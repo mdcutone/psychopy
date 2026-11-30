@@ -11,7 +11,7 @@ class EyetrackerCalibrationRoutine(BaseStandaloneRoutine):
     version = "2021.2.0"
     iconFile = Path(__file__).parent / "eyetracker_calib.png"
     iconSVG = Path(__file__).parent / 'EyetrackerCalibrationRoutine.svg'
-    tooltip = _translate("Calibration routine for eyetrackers")
+    tooltip = _translate("Run a Routine which calibrates an eyetracker")
     beta = True
 
     def __init__(self, exp, name='calibration',
@@ -265,7 +265,7 @@ class EyetrackerCalibrationRoutine(BaseStandaloneRoutine):
     def writeMainCode(self, buff):
         # Alert user if eyetracking isn't setup
         if self.exp.eyetracking == "None":
-            alert(code=4505)
+            alert(code=4505, obj=self)
         # Get inits
         inits = self.params
         # Code-ify 'from exp settings'

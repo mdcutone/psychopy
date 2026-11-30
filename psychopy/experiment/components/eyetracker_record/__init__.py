@@ -21,7 +21,7 @@ class EyetrackerRecordComponent(BaseComponent):
     version = "2021.2.0"
     iconFile = Path(__file__).parent / 'eyetracker_record.png'
     iconSVG = Path(__file__).parent / 'EyetrackerRecordComponent.svg'
-    tooltip = _translate('Start and / or Stop recording data from the eye tracker')
+    tooltip = _translate("Start and/or stop recording data from an eyetracker")
     beta = False
 
     def __init__(self, exp, parentName, name='etRecord',
@@ -138,7 +138,7 @@ class EyetrackerRecordComponent(BaseComponent):
         """
         # Alert user if eyetracking isn't setup
         if self.exp.eyetracking == "None":
-            alert(code=4505)
+            alert(code=4505, obj=self)
 
         buff.writeIndented("\n")
         buff.writeIndentedLines("# *%s* updates\n" % self.params['name'])
