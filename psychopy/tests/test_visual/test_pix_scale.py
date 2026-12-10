@@ -560,3 +560,87 @@ def test_cursorToRay(scaledWin):
         assert np.allclose(ray, scaledWin.coordToRay(rightEdge))
     finally:
         scaledWin.setDefaultView()
+
+
+@pytest.mark.parametrize('rasterScale', [1., 2.])
+def test_glFont_glyphByIndex(rasterScale):
+    # glyphs got by their index in the font (as text shaping gives them) are
+    # the same glyphs as those got by character, but rendered unhinted, and
+    # are kept apart from those got by character
+    import freetype as ft
+    from psychopy.tools.fontmanager import GLFont
+
+    path = _fontPath()
+    size = 30
+    font = GLFont(path, size, rasterScale=rasterScale)
+    face = ft.Face(str(path))
+    for char in 'Ag.':
+        index = font.hbFont.get_nominal_glyph(ord(char))
+        glyph = font.glyphByIndex(index)
+        # fetched once, then kept
+        assert font.glyphByIndex(index) is glyph
+        assert index not in font.glyphs
+        assert glyph.charcode == index
+        # in the texture
+        u0, v0, u1, v1 = glyph.texcoords
+        assert 0 <= u0 < u1 <= 1 and 0 <= v0 < v1 <= 1, char
+        # the same size and place as the hinted glyph, give or take hinting
+        # to whole pixels (and LCD padding, as in test_glFont_rasterScale)
+        drawnSize = lambda g: (g.size[0] / 3., g.size[1])
+        assert np.allclose(
+            drawnSize(glyph), drawnSize(font[char]), atol=1.5), char
+        assert np.allclose(glyph.offset, font[char].offset, atol=1), char
+        # unhinted, so its advance is as designed
+        face.load_char(char, ft.FT_LOAD_NO_SCALE)
+        design = face.glyph.advance.x / face.units_per_EM * size
+        assert glyph.advance[0] == pytest.approx(design, abs=1 / 64), char
+
+
+def test_glFont_hbFont():
+    # shaping with the font's HarfBuzz font gives positions in 1/64ths of a
+    # pixel at the font's size (as FreeType's are), whatever it's set to
+    import freetype as ft
+    import uharfbuzz as hb
+    from psychopy.tools.fontmanager import GLFont
+
+    path = _fontPath()
+    face = ft.Face(str(path))
+    text = 'Hello'
+    design = 0
+    for char in text:
+        face.load_char(char, ft.FT_LOAD_NO_SCALE)
+        design += face.glyph.advance.x / face.units_per_EM
+
+    font = GLFont(path, 30)
+    for size in (30, 12.8):
+        font.size = size
+        buf = hb.Buffer()
+        buf.add_str(text)
+        buf.guess_segment_properties()
+        # (no kerning, to compare with the advances of each glyph)
+        hb.shape(font.hbFont, buf, {'kern': False})
+        advance = sum(pos.x_advance for pos in buf.glyph_positions) / 64
+        assert advance == pytest.approx(design * size, abs=len(text) / 64)
+    # (the same HarfBuzz font, rescaled)
+    assert font.hbFont is font.hbFont
+
+
+def test_glFont_glyphByIndex_ligature():
+    # shaping Arabic gives glyphs which have no character of their own (here
+    # the lam-alef ligature), which are got by index
+    import uharfbuzz as hb
+    from psychopy.tools.fontmanager import GLFont
+
+    font = GLFont(_fontPath(), 30)
+    if not font.hbFont.get_nominal_glyph(ord('\u0644')):
+        pytest.skip("font has no Arabic glyphs")
+    buf = hb.Buffer()
+    buf.add_str('\u0644\u0627')  # lam, alef
+    buf.guess_segment_properties()
+    hb.shape(font.hbFont, buf)
+    assert len(buf.glyph_infos) == 1
+    index = buf.glyph_infos[0].codepoint
+    assert index not in (font.hbFont.get_nominal_glyph(ord('\u0644')),
+                         font.hbFont.get_nominal_glyph(ord('\u0627')))
+    glyph = font.glyphByIndex(index)
+    assert glyph.size[0] > 0 and glyph.size[1] > 0
