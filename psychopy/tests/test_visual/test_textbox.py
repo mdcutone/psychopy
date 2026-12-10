@@ -488,6 +488,40 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         # Set editable back to start value
         self.textbox.editable = wasEditable
 
+    def test_text_moves_caret(self):
+        # setting the text puts the caret at the end of it (as where it was is
+        # in text which has gone), so typing goes on from there
+        textbox = self.textbox
+        textbox.editable = True
+        textbox.caret.index = 5
+        textbox.text = ""
+        assert textbox.caret.index == 0
+        for char in "ab":
+            textbox._onText(char)
+        assert textbox.rawText == "ab"
+        assert textbox.caret.index == 2
+        textbox.text = "hello"
+        assert textbox.caret.index == 5
+        # (setting the same text again changes nothing, as Builder does each
+        # frame when the text is set every frame)
+        textbox.caret.index = 2
+        textbox.text = "hello"
+        assert textbox.caret.index == 2
+        # styling the text again leaves the caret where it is
+        textbox.languageStyle = 'RTL'
+        assert textbox.caret.index == 2
+        textbox.languageStyle = 'LTR'
+        # editing puts it where the edit leaves it
+        textbox._onCursorKeys('MOTION_BACKSPACE')
+        assert (textbox.rawText, textbox.caret.index) == ("hllo", 1)
+        textbox._onCursorKeys('MOTION_DELETE')
+        assert (textbox.rawText, textbox.caret.index) == ("hlo", 1)
+        # as do clearing and resetting the text
+        textbox.clear()
+        assert textbox.caret.index == 0
+        textbox.reset()
+        assert textbox.caret.index == len(textbox.text)
+
     def test_basic(self):
         pass
 
@@ -1653,6 +1687,96 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
             assert not unicodedata.category(word[start]).startswith('M')
         # (each broken line is hyphenated)
         assert len(self.textbox._renderChars) >= len(lineLens) - 1
+
+    def _caretXs(self):
+        """Where the caret is drawn (x, pix) at each index of the text."""
+        xs = []
+        for i in range(len(self.textbox._text) + 1):
+            self.textbox.caret.index = i
+            xs.append(self.textbox.caret.vertices[0, 0])
+        return np.array(xs)
+
+    def test_rtl_caret_moves_left(self):
+        # the caret goes on to the left through text read right to left,
+        # starting on the right of the first character and ending on the left
+        # of the last
+        text = "كتب الولد"
+        quads = self._layOutArabic(text, alignment='center')
+        xs = self._caretXs()
+        assert np.all(np.diff(xs) < 0)
+        # (characters are drawn as wide as their glyph, not as far as the next
+        # one along, so their edges are a little in from the caret)
+        assert xs[0] == pytest.approx(quads[0, :, 0].max(), abs=3)
+        assert xs[-1] == pytest.approx(quads[len(text) - 1, :, 0].min(), abs=3)
+
+    def test_rtl_caret_in_ligature(self):
+        # in a glyph drawn for several characters (lam-alef), the caret goes
+        # part way across it
+        self._layOutArabic("لا")
+        xs = self._caretXs()
+        assert xs[0] > xs[1] > xs[2]
+
+    def test_rtl_caret_numbers(self):
+        # the caret goes on to the right through numbers in right-to-left text
+        text = "عندك 12 جملة"
+        quads = self._layOutArabic(text)
+        xs = self._caretXs()
+        one, two = text.index('1'), text.index('2')
+        assert xs[one] < xs[two]
+        assert xs[one] == pytest.approx(quads[one, :, 0].min(), abs=3)
+        assert xs[two] == pytest.approx(quads[two, :, 0].min(), abs=3)
+
+    @pytest.mark.parametrize('flipHoriz', [False, True])
+    @pytest.mark.parametrize('alignment', ['top left', 'center', 'bottom right'])
+    def test_rtl_caret_between_chars(self, flipHoriz, alignment):
+        # wherever the text is put, and however it's flipped, the caret is
+        # between the characters either side of it (between their middles, as
+        # Arabic glyphs may reach over those next to them), on their line
+        text = "كتب الولد رسالة طويلة جدا إلى صديقه"
+        quads = self._layOutArabic(
+            text, alignment=alignment, flipHoriz=flipHoriz)
+        lineNs = self.textbox._lineNs
+        for i in range(1, len(text)):
+            if lineNs[i - 1] != lineNs[i] or ' ' in text[i - 1:i + 1]:
+                continue  # (spaces have no glyph to be between)
+            self.textbox.caret.index = i
+            caret = self.textbox.caret.vertices
+            middles = quads[[i - 1, i], :, 0].mean(axis=1)
+            assert middles.min() <= caret[0, 0] <= middles.max(), i
+            for j in (i - 1, i):
+                assert caret[:, 1].min() < quads[j, :, 1].max()
+                assert quads[j, :, 1].min() < caret[:, 1].max()
+
+    def test_rtl_typing(self):
+        # typing goes in the order it's typed, wherever the caret is drawn,
+        # and the arrow keys move the caret the way they point
+        self.textbox.editable = True
+        self._layOutArabic("")
+
+        def press(key):
+            # (drawn after each key, as when typed)
+            if key.startswith('MOTION_'):
+                self.textbox._onCursorKeys(key)
+            else:
+                self.textbox._onText(key)
+            self.textbox.draw()
+
+        for char in "كتب":
+            press(char)
+        assert self.textbox.rawText == "كتب"
+        assert self.textbox.caret.index == 3
+        press('MOTION_RIGHT')  # (back, before the beh)
+        assert self.textbox.caret.index == 2
+        press("ا")
+        assert self.textbox.rawText == "كتاب"
+        press('MOTION_LEFT')  # (on, to the end)
+        assert self.textbox.caret.index == 4
+        press('MOTION_BACKSPACE')
+        assert self.textbox.rawText == "كتا"
+        # the caret ends up on the left of the text
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        caretX = self.textbox.caret.vertices[0, 0]
+        assert caretX <= quads[:3, :, 0].min() + 3
 
 
 def test_font_manager():
