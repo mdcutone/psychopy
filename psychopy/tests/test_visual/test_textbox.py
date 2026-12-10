@@ -1,4 +1,5 @@
 from pathlib import Path
+import unicodedata
 
 import numpy as np
 
@@ -1503,6 +1504,155 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
             filename = Path(utils.TESTS_DATA_PATH) / f"{self.__class__.__name__}_testLetterSpacing_{nameSafe}.png"
             # self.win.getMovieFrame(buffer='back').save(filename)
             utils.compareScreenshot(filename, self.win, crit=20)
+
+    # --- text laid out right to left, which is shaped ------------------------
+
+    def _layOutArabic(self, text, **attrs):
+        """Lay out some text in Arabic, in a font which has it, returning the
+        corners (pix) of each quad, render-only characters' after those of
+        the text's characters (n, 4, 2)."""
+        self.textbox.fontMGR.addGoogleFont("Noto Sans Arabic")
+        self.textbox.font = "Noto Sans Arabic"
+        for name, value in attrs.items():
+            setattr(self.textbox, name, value)
+        self.textbox.languageStyle = 'Arabic'
+        self.textbox.text = text
+        self.textbox.draw()
+        return np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+
+    @staticmethod
+    def _wordSpans(text):
+        """Start and end of each word of some text."""
+        spans = []
+        start = 0
+        for word in text.split(' '):
+            spans.append((start, start + len(word)))
+            start += len(word) + 1
+        return spans
+
+    def test_rtl_lines_in_order(self):
+        # a paragraph read right to left starts on the right of its first
+        # line, and goes on from the right of the next (lines are broken in
+        # the order the text is typed in, and then drawn right to left)
+        text = "كتب الولد رسالة طويلة جدا إلى صديقه في المدينة البعيدة"
+        quads = self._layOutArabic(text, alignment='top right')
+        lineNs = self.textbox._lineNs
+        assert lineNs.max() >= 2
+        assert np.all(np.diff(lineNs) >= 0)
+        # each word right of the next on its line
+        spans = self._wordSpans(text)
+        for (s0, e0), (s1, e1) in zip(spans[:-1], spans[1:]):
+            if lineNs[s0] == lineNs[s1]:
+                assert quads[s0:e0, :, 0].min() > quads[s1:e1, :, 0].max()
+        # the first line reaches the right of the box
+        right = self.textbox.contentBox._vertices.pix[:, 0].max()
+        first = quads[:len(text)][lineNs == 0]
+        assert first[:, :, 0].max() == pytest.approx(right, abs=2)
+
+    def test_rtl_quad_for_each_char(self):
+        # each character has a quad of its own, before any other glyphs drawn:
+        # the first of a cluster drawn as one glyph (here lam-alef) has its
+        # glyph, the other has nothing
+        text = "لا مُدَرِّسَةٌ"
+        quads = self._layOutArabic(text)
+        n = len(text)
+        assert len(self.textbox._lineNs) == n
+        assert len(quads) == n + len(self.textbox._renderChars)
+        assert np.ptp(quads[0, :, 0]) > 0
+        assert np.ptp(quads[1, :, 0]) == 0
+
+    def test_rtl_glyphs_as_shaped(self):
+        # glyphs (diacritics included) are put just where HarfBuzz puts them
+        import uharfbuzz as hb
+
+        word = "مُدَرِّسَةٌ"
+        quads = self._layOutArabic(word)
+        font = self.textbox.glFont
+        buf = hb.Buffer()
+        buf.add_str(word)
+        buf.guess_segment_properties()
+        buf.cluster_level = hb.BufferClusterLevel.MONOTONE_CHARACTERS
+        hb.shape(font.hbFont, buf, {})
+        expected = {}
+        pen = 0.0
+        for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
+            glyph = font.glyphByIndex(info.codepoint)
+            # (one glyph to each cluster, in this word: each character but
+            # the kasra, which Noto draws with the shadda before it as one)
+            assert info.cluster not in expected
+            expected[info.cluster] = (
+                pen + pos.x_offset / 64 + glyph.offset[0],
+                pos.y_offset / 64 + glyph.offset[1])
+            pen += pos.x_advance / 64
+        assert len(expected) >= len(word) - 1
+        drawn = {i: (quads[i, :, 0].min(), quads[i, 0, 1]) for i in expected}
+        for i in expected:
+            for axis in (0, 1):
+                assert drawn[i][axis] - drawn[0][axis] == pytest.approx(
+                    expected[i][axis] - expected[0][axis], abs=0.01), (i, axis)
+
+    def test_rtl_numbers(self):
+        # numbers in right-to-left text are drawn left to right
+        text = "عندك 12 جملة"
+        quads = self._layOutArabic(text)
+        one, two = text.index('1'), text.index('2')
+        assert quads[one, :, 0].max() <= quads[two, :, 0].min() + 0.01
+        # (and between the words either side of them)
+        assert quads[0, :, 0].min() > quads[two, :, 0].max()
+        assert quads[len(text) - 1, :, 0].max() < quads[one, :, 0].min()
+
+    def test_rtl_styling(self):
+        # markup is read in the order the text is typed in
+        text = "**كتب** الولد [color=red]رسالة[/color]"
+        self._layOutArabic(text)
+        visible = "كتب الولد رسالة"
+        assert self.textbox._text == visible
+        bold = self.textbox._styles['bold']
+        assert [bool(b) for b in bold] == [i < 3 for i in range(len(visible))]
+        colors = np.asarray(self.textbox._colors).reshape(-1, 4, 4)
+        start = visible.index("رسالة")
+        for i in range(len(visible)):
+            isRed = np.allclose(colors[i, 0, :3], (1, 0, 0))
+            assert isRed == (i >= start), i
+
+    def test_rtl_cluster_color(self):
+        # a glyph drawn for several characters (here lam-alef) is the color of
+        # the first of them
+        self._layOutArabic("[color=red]ل[/color]ا")
+        colors = np.asarray(self.textbox._colors).reshape(-1, 4, 4)
+        assert np.allclose(colors[0, :, :3], (1, 0, 0))
+
+    def test_language_style_after_text(self):
+        # setting the language style lays out the text already there again
+        self.textbox.fontMGR.addGoogleFont("Noto Sans Arabic")
+        self.textbox.font = "Noto Sans Arabic"
+        self.textbox.text = "لا"
+        self.textbox.draw()
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        assert np.ptp(quads[1, :, 0]) > 0  # (alef drawn on its own)
+        self.textbox.languageStyle = 'Arabic'
+        self.textbox.draw()
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        assert np.ptp(quads[1, :, 0]) == 0  # (drawn with lam)
+        self.textbox.languageStyle = 'LTR'
+        self.textbox.draw()
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        assert np.ptp(quads[1, :, 0]) > 0
+
+    def test_rtl_long_word_broken(self):
+        # a word too long for a line is broken across lines, not between a
+        # letter and a diacritic on it
+        word = "مُسْتَشْفَيَاتُهُمْ"
+        self._layOutArabic(word, size=(0.25, 1), hyphenate=True)
+        lineLens = self.textbox._lineLenChars
+        assert len(lineLens) > 1
+        assert sum(lineLens) == len(word) and min(lineLens) > 0
+        start = 0
+        for lineLen in lineLens[:-1]:
+            start += lineLen
+            assert not unicodedata.category(word[start]).startswith('M')
+        # (each broken line is hyphenated)
+        assert len(self.textbox._renderChars) >= len(lineLens) - 1
 
 
 def test_font_manager():
