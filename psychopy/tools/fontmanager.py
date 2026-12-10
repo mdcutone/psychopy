@@ -418,6 +418,11 @@ class GLFont:
         self.face = ft.Face(str(filename))  # ft.Face doesn't support Pathlib yet
         self.size = size
         self.glyphs = {}
+        # glyphs by their index in the font, as text shaping gives them (see
+        # `glyphByIndex`), kept apart from `glyphs` as those are by character
+        self._glyphsByIndex = {}
+        self._indexFace = None  # face glyphs are rendered by index in
+        self._hbFont = None  # (see `hbFont`)
         self.info = FontInfo(filename, self.face)
         self._dirty = False
         # Get metrics
@@ -561,29 +566,14 @@ class GLFont:
         possibleBlank = None
         nBlanks = 0
 
+        flags = ft.FT_LOAD_RENDER | ft.FT_LOAD_FORCE_AUTOHINT
+        flags |= ft.FT_LOAD_TARGET_LCD
         for charcode in charcodes:
             if charcode in self.glyphs:
                 continue
-            # set in 26.6 fixed point (as for the metrics in `size`), as
-            # `set_pixel_sizes` only takes whole pixels, so would draw a
-            # fractional size (e.g. from 'height' units) a size smaller
-            face.set_char_size(int(self.size * self.scale))
-
             self._dirty = True
-            flags = ft.FT_LOAD_RENDER | ft.FT_LOAD_FORCE_AUTOHINT
-            flags |= ft.FT_LOAD_TARGET_LCD
-
-            face.load_char(charcode, flags)
-            # How far the next glyph is along is always from the glyph at
-            # `size`, so text is laid out (e.g. wrapped) the same whatever
-            # resolution it's rendered at. Hinted at a higher resolution, the
-            # advances would add up differently along a line.
-            advance = (face.glyph.advance.x / self.scale,
-                       face.glyph.advance.y / self.scale)
-            if self.rasterScale != 1:
-                face.set_char_size(
-                    int(self.size * self.rasterScale * self.scale))
-                face.load_char(charcode, flags)
+            advance = self._loadGlyph(
+                face, lambda: face.load_char(charcode, flags))
             bitmap = face.glyph.bitmap
             # check if this looks like a blank (same as a prev glyph)
             if bitmap.buffer == lastGlyph:
@@ -592,44 +582,7 @@ class GLFont:
                 nBlanks += 1
                 continue
             lastGlyph = bitmap.buffer
-            left = face.glyph.bitmap_left
-            top = face.glyph.bitmap_top
-            width = face.glyph.bitmap.width
-            rows = face.glyph.bitmap.rows
-            pitch = face.glyph.bitmap.pitch
-
-            if self.format == 'rgb':
-                x, y, w, h = self.atlas.get_region(width / 5, rows + 2)
-            else:
-                x, y, w, h = self.atlas.get_region(width + 2, rows + 2)
-
-            if x < 0:
-                msg = ("Failed to fit char into font texture ({} at size {}px)"
-                       .format(face.family_name, self.size))
-                raise RuntimeError(msg)
-
-            x, y = x + 1, y + 1
-            w, h = w - 2, h - 2
-
-            data = np.array(bitmap.buffer).reshape(rows, pitch)
-            data = data[:h, :w]
-
-            if self.format == 'rgb':
-                Z = (((data / 255.0) ** 1.5) * 255).astype(np.ubyte)
-            self.atlas.set_region((x, y, w, h), data)
-
-            # Build glyph, measured at `size` (rather than in texels, which
-            # there are `rasterScale` of to each unit)
-            size = w / self.rasterScale, h / self.rasterScale
-            offset = left / self.rasterScale, top / self.rasterScale
-
-            u0 = (x + 0.0) / float(self.atlas.width)
-            v0 = (y + 0.0) / float(self.atlas.height)
-            u1 = (x + w - 0.0) / float(self.atlas.width)
-            v1 = (y + h - 0.0) / float(self.atlas.height)
-            texcoords = (u0, v0, u1, v1)
-            glyph = TextureGlyph(charcode, size, offset, advance, texcoords)
-            self.glyphs[charcode] = glyph
+            self.glyphs[charcode] = self._addToAtlas(face, charcode, advance)
 
             # Generate kerning
             # for g in self.glyphs.values():
@@ -645,6 +598,161 @@ class GLFont:
 
         logging.debug("TextBox2 loaded {} chars with {} blanks and {} valid"
                      .format(len(charcodes), nBlanks, len(charcodes) - nBlanks))
+
+    def glyphByIndex(self, index):
+        """Get the glyph with this index in the font, fetching it the first
+        time it's asked for.
+
+        Text shaping (see `hbFont`) gives glyphs by index rather than by
+        character, as what's drawn for a character depends on those around
+        it (e.g. joined forms and ligatures in Arabic), and some glyphs (e.g.
+        those forms) have no character of their own.
+
+        These glyphs are rendered unhinted, as the positions shaping gives
+        (e.g. of a diacritic on the letter it's on) are for the outlines as
+        designed. Their advances are from FreeType at `size`, but text which
+        is shaped is laid out by the advances shaping gives.
+
+        Parameters
+        ----------
+        index : int
+            Index of the glyph in the font (as `hb.GlyphInfo.codepoint`).
+
+        Returns
+        -------
+        TextureGlyph
+            The glyph (with `charcode` being its index).
+        """
+        glyph = self._glyphsByIndex.get(index)
+        if glyph is None:
+            if self._indexFace is None:
+                # (a face of its own, as `face` is the one the font's metrics
+                # are from, and loading a glyph sets the size of the face)
+                self._indexFace = ft.Face(str(self.filename))
+            face = self._indexFace
+            flags = ft.FT_LOAD_RENDER | ft.FT_LOAD_NO_HINTING
+            flags |= ft.FT_LOAD_TARGET_LCD
+            advance = self._loadGlyph(
+                face, lambda: face.load_glyph(index, flags))
+            glyph = self._addToAtlas(face, index, advance)
+            self._glyphsByIndex[index] = glyph
+            self._dirty = True
+
+        return glyph
+
+    @property
+    def hbFont(self):
+        """HarfBuzz font of the same font file, for shaping text (`hb.Font`).
+
+        Its scale is set so that the positions and advances it gives when
+        shaping are in 1/64ths of a pixel at `size` (as FreeType's are), and
+        is kept up to date with `size`. Glyphs it gives are got from
+        `glyphByIndex`.
+        """
+        import uharfbuzz as hb
+
+        if self._hbFont is None:
+            blob = hb.Blob.from_file_path(str(self.filename))
+            self._hbFont = hb.Font(hb.Face(blob))
+        scale = int(self.size * self.scale)
+        if self._hbFont.scale != (scale, scale):
+            self._hbFont.scale = (scale, scale)
+
+        return self._hbFont
+
+    def _loadGlyph(self, face, load):
+        """Load a glyph into `face`, rendered at the resolution of the font
+        (`size` times `rasterScale`).
+
+        Parameters
+        ----------
+        face : freetype.Face
+            Face to load the glyph into.
+        load : callable
+            Loads the glyph into `face` (called with no arguments) at the size
+            `face` is set to, e.g. ``lambda: face.load_char(char, flags)``.
+
+        Returns
+        -------
+        tuple
+            How far along (x, y) the glyph takes the next one, at `size`.
+        """
+        # set in 26.6 fixed point (as for the metrics in `size`), as
+        # `set_pixel_sizes` only takes whole pixels, so would draw a
+        # fractional size (e.g. from 'height' units) a size smaller
+        face.set_char_size(int(self.size * self.scale))
+        load()
+        # How far the next glyph is along is always from the glyph at
+        # `size`, so text is laid out (e.g. wrapped) the same whatever
+        # resolution it's rendered at. Hinted at a higher resolution, the
+        # advances would add up differently along a line.
+        advance = (face.glyph.advance.x / self.scale,
+                   face.glyph.advance.y / self.scale)
+        if self.rasterScale != 1:
+            face.set_char_size(
+                int(self.size * self.rasterScale * self.scale))
+            load()
+
+        return advance
+
+    def _addToAtlas(self, face, charcode, advance):
+        """Put the glyph loaded into `face` (see `_loadGlyph`) into the
+        texture, and make a `TextureGlyph` of it.
+
+        Parameters
+        ----------
+        face : freetype.Face
+            Face the glyph is loaded into.
+        charcode : str or int
+            Character (or glyph index) the glyph is for.
+        advance : tuple
+            How far along (x, y) the glyph takes the next one, at `size`.
+
+        Returns
+        -------
+        TextureGlyph
+            The glyph, measured at `size`.
+        """
+        bitmap = face.glyph.bitmap
+        left = face.glyph.bitmap_left
+        top = face.glyph.bitmap_top
+        width = face.glyph.bitmap.width
+        rows = face.glyph.bitmap.rows
+        pitch = face.glyph.bitmap.pitch
+
+        if self.format == 'rgb':
+            x, y, w, h = self.atlas.get_region(width / 5, rows + 2)
+        else:
+            x, y, w, h = self.atlas.get_region(width + 2, rows + 2)
+
+        if x < 0:
+            msg = ("Failed to fit char into font texture ({} at size {}px)"
+                   .format(face.family_name, self.size))
+            raise RuntimeError(msg)
+
+        x, y = x + 1, y + 1
+        w, h = w - 2, h - 2
+
+        data = np.array(bitmap.buffer).reshape(rows, pitch)
+        data = data[:h, :w]
+
+        if self.format == 'rgb':
+            Z = (((data / 255.0) ** 1.5) * 255).astype(np.ubyte)
+        self.atlas.set_region((x, y, w, h), data)
+
+        # Build glyph, measured at `size` (rather than in texels, which
+        # there are `rasterScale` of to each unit)
+        size = w / self.rasterScale, h / self.rasterScale
+        offset = left / self.rasterScale, top / self.rasterScale
+
+        u0 = (x + 0.0) / float(self.atlas.width)
+        v0 = (y + 0.0) / float(self.atlas.height)
+        u1 = (x + w - 0.0) / float(self.atlas.width)
+        v1 = (y + h - 0.0) / float(self.atlas.height)
+        texcoords = (u0, v0, u1, v1)
+        glyph = TextureGlyph(charcode, size, offset, advance, texcoords)
+
+        return glyph
 
     def saveToCache(self):
         """Store the current font texture as an image file.
