@@ -561,6 +561,28 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         textbox.formattingSyntax = 'html'
         assert textbox.caret.index == 4  # (after "**ab", now it's seen)
 
+    def test_color_space_restyles(self):
+        # colors in the markup without a space are in the textbox's color
+        # space, so changing it styles the text already there again
+        textbox = self.textbox
+        oldSpace = textbox.colorSpace
+        try:
+            textbox.formattingSyntax = 'md'
+            textbox.colorSpace = 'rgb255'
+            textbox.text = "[color=[255,0,0]]ab[/color]"
+            assert textbox.text == "ab"
+            assert np.allclose(textbox._styles['color'][0], (1, 0, 0, 1))
+            textbox.colorSpace = 'rgb1'
+            textbox.text = "[color=[0,0,1]]ab[/color]"
+            assert np.allclose(textbox._styles['color'][0], (0, 0, 1, 1))
+            textbox.caret.index = 1
+            textbox.colorSpace = 'rgb255'
+            assert np.allclose(
+                textbox._styles['color'][0], (0, 0, 1 / 255, 1), atol=0.001)
+            assert textbox.caret.index == 1
+        finally:
+            textbox.colorSpace = oldSpace
+
     def test_basic(self):
         pass
 
@@ -1920,6 +1942,30 @@ def test_styling_list_color(text, visible, colors):
             assert np.allclose(styles['color'][i], color, atol=0.01), i
     for i in range(len(visible) + 1):
         assert styling.raw2visible(styling.visible2raw(i)) == i
+
+
+@pytest.mark.parametrize('text, colorSpace, color', [
+    # a list is in the color space given...
+    ("[color=[255,0,0]]a[/color]", "rgb255", (1, 0, 0, 1)),
+    ("[color=[1,0,0]]a[/color]", "rgb", (1, .5, .5, 1)),
+    # ...unless the markup gives one
+    ("[color=[255,0,0] space=rgb255]a[/color]", "rgb", (1, 0, 0, 1)),
+    # names are names in any space
+    ("[color=red]a[/color]", "rgb255", (1, 0, 0, 1)),
+    ("<span style=\"color: red\">a</span>", "rgb255", (1, 0, 0, 1)),
+    # and what can't be read is grey (e.g. as it's being typed), not an error
+    ("[color=notacolor]a[/color]", "rgb", (.5, .5, .5, 1)),
+    ("[color=[1,0,0]]a[/color]", None, (.5, .5, .5, 1)),
+])
+def test_styling_color_space(text, colorSpace, color):
+    # colors in markup without a space are in the textbox's color space
+    from psychopy.visual.textbox2.textbox2 import Styling
+
+    syntax = "html" if text.startswith("<") else "md"
+    got, styles = Styling(
+        text, syntax=syntax, colorSpace=colorSpace).getVisibleTextAndStyling()
+    assert got == "a"
+    assert np.allclose(styles['color'][0], color, atol=0.01)
 
 
 def test_font_manager():

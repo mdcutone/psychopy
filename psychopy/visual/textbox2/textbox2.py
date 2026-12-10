@@ -1025,6 +1025,21 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         # style any text again, as it's styled according to this
         self._restyle()
 
+    @property
+    def colorSpace(self):
+        """The color space of `color` and of other colors (see
+        `ColorMixin.colorSpace`), and of colors in the text's markup which
+        aren't given one, e.g. ``[color=[255,0,0]]red[/color]`` (see
+        `Styling`).
+        """
+        return ColorMixin.colorSpace.fget(self)
+
+    @colorSpace.setter
+    def colorSpace(self, value):
+        ColorMixin.colorSpace.fset(self, value)
+        # style any text again, as colors in it may be in this space
+        self._restyle()
+
     def _restyle(self):
         """Style the text again (e.g. as how it's styled has changed), the
         caret staying where it is in the text as it's written (e.g. if the
@@ -1129,7 +1144,8 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         # there's nothing to do (Builder sets the text every frame when it's
         # updated every frame, changed or not), as anything else it's laid out
         # with is checked before it's next used (see `_ensureLayout`)
-        stylingKey = (text, self.formattingSyntax, self.languageStyle)
+        stylingKey = (
+            text, self.formattingSyntax, self.languageStyle, self.colorSpace)
         if stylingKey == self.__dict__.get('_stylingKey'):
             return False
         # split into visible text and styling array
@@ -1137,6 +1153,7 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             text,
             syntax=self.formattingSyntax,
             languageStyle=self.languageStyle,
+            colorSpace=self.colorSpace,
         )
         self._text, self._styles = self._stylingObj.getVisibleTextAndStyling()
         self._stylingKey = stylingKey
@@ -3302,10 +3319,15 @@ class Styling:
             - "arabic": Text is arabic (same as RTL: either is shaped, see
               `TextBox2._layoutShaped`)
         Text is styled in the order it's typed in, whichever it is.
+    colorSpace : str or None
+        Color space of colors in the markup which aren't given one (e.g.
+        `[color=[1,0,0]]`, which is red if this is "rgb255"). Colors which
+        are names or hex are read as such, whatever this is.
     """
 
-    def __init__(self, text, syntax="md", languageStyle="LTR"):
+    def __init__(self, text, syntax="md", languageStyle="LTR", colorSpace=None):
         self.text = text
+        self.colorSpace = colorSpace
         # where each character of the visible text is in the raw text (see
         # `getVisibleTextAndStyling`)
         self._origins = None
@@ -3403,6 +3425,21 @@ class Styling:
 
         return origins[index - 1] + 1
 
+    def _color(self, color, space=None):
+        """The color written in markup, as rgba (0:1), in the space given with
+        it, else in `colorSpace` (names and hex are read as such in either). A
+        color which can't be read in that space (e.g. a misspelt name, or
+        markup part way through being typed) is read as a name, as it was
+        before spaces were used (giving the default grey if it isn't one)."""
+        space = space or self.colorSpace or "named"
+        try:
+            col = Color(color, space)
+            if col.valid:
+                return col.render('rgba1')
+        except Exception:
+            pass
+        return Color(color, "named").render('rgba1')
+
     def getVisibleTextAndStyling(self):
         """
         Get the visible text and matching styling arrays for this object's text..
@@ -3458,13 +3495,7 @@ class Styling:
                 groups = match.groupdict()
                 value = True
                 if "color" in groups:
-                    # (a color space given in the markup, if the syntax has
-                    # them, else a named color)
-                    if "space" in groups:
-                        col = Color(groups["color"], groups["space"])
-                    else:
-                        col = Color(groups["color"], "named")
-                    value = col.render('rgba1')
+                    value = self._color(groups["color"], groups.get("space"))
                 items.append(
                     (style, origins[contentStart:contentEnd], value, nPass))
             pieces.append(text[last:])
