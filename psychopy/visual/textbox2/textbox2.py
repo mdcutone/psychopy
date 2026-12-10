@@ -3275,6 +3275,13 @@ class Caret(ColorMixin):
         ])
 
 
+def _without(pattern):
+    """Regex for some characters (at least one, as few as can be) which
+    don't have a match of `pattern` starting at any of them (e.g. the content
+    of a pair of tags with no opening tag of the same kind in it)."""
+    return r"(?:(?!" + pattern + r").)+?"
+
+
 class Styling:
     """
     Handles styling for a block of text.
@@ -3308,9 +3315,16 @@ class Styling:
         self.patterns = {}
         self.escapes = []
         if syntax == "md":
-            # regex patterns for formatting markdown-style
+            # regex patterns for formatting markdown-style (a style written as
+            # a pair of tags can be within another of the same style, as its
+            # content can't have the opening tag of another in it, so the
+            # innermost pair is matched first, see `getVisibleTextAndStyling`)
+            openColor = r"\[colou?r *="
             self.patterns = {
-                'color': r"\[colou?r *= *(?P<color>.+?)(?: +space *= *(?P<space>.+?))?\](?P<content>.+?)\[\/colou?r\]",
+                'color': (
+                    r"\[colou?r *= *(?P<color>" + _without(openColor) + r")"
+                    r"(?: +space *= *(?P<space>" + _without(openColor) + r"))?\]"
+                    r"(?P<content>" + _without(openColor) + r")\[\/colou?r\]"),
                 'bolditalic': r"(?<![\*\\])\*\*\*(?P<content>[^\*]+?)\*\*\*(?!\*)",
                 'bold': r"(?<![\*\\])\*\*(?P<content>[^\*]+?)\*\*(?!\*)",
                 'italic': r"(?<![\*\\])\*(?P<content>[^\*]+?)\*(?!\*)"
@@ -3320,12 +3334,22 @@ class Styling:
                 r"\\(?P<content>\*)"
             ]
         elif syntax == "html":
-            # regex patterns for formatting html-style
+            # regex patterns for formatting html-style (likewise, tags can
+            # be within others of the same style)
             self.patterns = {
-                'color': r"<span +style=[\"']color: *(?P<color>[^\"';]+?) *;?[\"']>(?P<content>.+?)<\/span>",
-                'bolditalic': r"(?:<b><i>|<i><b>)(?P<content>.+?)(?:<\/b><\/i>|<\/i><\/b>)",
-                'bold': r"(?<!<i>)<b>(?!<i>)(?P<content>.+?)(?<!<\/i>)<\/b>(?!<\/i>)",
-                'italic': r"(?<!<b>)<i>(?!<b>)(?P<content>.+?)(?<!<\/b>)<\/i>(?!<\/b>)"
+                'color': (
+                    r"<span +style=[\"']color: *(?P<color>[^\"';]+?) *;?[\"']>"
+                    r"(?P<content>" + _without(r"<span[ >]") + r")<\/span>"),
+                'bolditalic': (
+                    r"(?:<b><i>|<i><b>)"
+                    r"(?P<content>" + _without(r"<b><i>|<i><b>") + r")"
+                    r"(?:<\/b><\/i>|<\/i><\/b>)"),
+                'bold': (
+                    r"(?<!<i>)<b>(?!<i>)(?P<content>" + _without(r"<b>") + r")"
+                    r"(?<!<\/i>)<\/b>(?!<\/i>)"),
+                'italic': (
+                    r"(?<!<b>)<i>(?!<b>)(?P<content>" + _without(r"<i>") + r")"
+                    r"(?<!<\/b>)<\/i>(?!<\/b>)"),
             }
             # hide all other HTML tags
             self.escapes = [
@@ -3397,18 +3421,28 @@ class Styling:
         text = self.text
         # where each character of `text` is in the raw text
         origins = list(range(len(text)))
-        # each bit of markup: its style, the raw indices of its content and
-        # its value (its color, or True)
+        # each bit of markup: its style, the raw indices of its content, its
+        # value (its color, or True) and the pass it was taken out on
         items = []
-        steps = list(self.patterns.items())
-        steps += [("escape", escape) for escape in self.escapes]
-        for style, pattern in steps:
+        nPass = 0
+        # (each style's markup is taken out until there's none left, as markup
+        # within other markup of the same style is matched first, and that
+        # around it once it's gone; escapes are taken out once, as what's
+        # left of an escape isn't another)
+        steps = [(style, pattern, True)
+                 for style, pattern in self.patterns.items()]
+        steps += [("escape", escape, False) for escape in self.escapes]
+        while steps:
+            style, pattern, again = steps[0]
+            nPass += 1
             # take the markup out, leaving its content (as `re.sub` with
             # `\g<content>` does), keeping where each character came from
+            nMatches = 0
             pieces = []
             kept = []
             last = 0
             for match in re.finditer(pattern, text):
+                nMatches += 1
                 contentStart, contentEnd = match.span("content")
                 pieces.append(text[last:match.start()])
                 kept.extend(origins[last:match.start()])
@@ -3427,11 +3461,14 @@ class Styling:
                     else:
                         col = Color(groups["color"], "named")
                     value = col.render('rgba1')
-                items.append((style, origins[contentStart:contentEnd], value))
+                items.append(
+                    (style, origins[contentStart:contentEnd], value, nPass))
             pieces.append(text[last:])
             kept.extend(origins[last:])
             text = "".join(pieces)
             origins = kept
+            if not (again and nMatches):
+                del steps[0]
         self._origins = origins
         # create by-character arrays for each style
         styling = {
@@ -3439,11 +3476,14 @@ class Styling:
             for style in self.patterns
         }
         # apply each bit of markup to its characters which are seen, from the
-        # first to start to the last (so markup within other markup of the
-        # same style, e.g. a color within another, wins on its characters)
+        # first to start to the last, the widest first of those starting
+        # together, and the last taken out first of those on the same
+        # characters (so markup within other markup of the same style, e.g. a
+        # color within another, wins on its characters)
         visibleIndex = {raw: i for i, raw in enumerate(origins)}
-        items.sort(key=lambda item: item[1][0] if item[1] else -1)
-        for style, rawIndices, value in items:
+        items.sort(key=lambda item: (
+            (item[1][0], -item[1][-1]) if item[1] else (-1, 0), -item[3]))
+        for style, rawIndices, value, _ in items:
             for raw in rawIndices:
                 i = visibleIndex.get(raw)
                 if i is not None:

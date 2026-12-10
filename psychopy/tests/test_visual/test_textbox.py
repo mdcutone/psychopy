@@ -1854,6 +1854,47 @@ def test_styling_nested(syntax, text, bold):
     assert all(a <= b for a, b in zip(raw[:-1], raw[1:]))
 
 
+def _span(color):
+    return '<span style="color: {}">'.format(color)
+
+
+@pytest.mark.parametrize('syntax, text, visible, colors', [
+    # (colors by the first letter of their names, '.' for none)
+    ("md", "[color=red]a [color=blue]b[/color] c[/color]", "a b c", "rrbrr"),
+    ("md", "[color=red]a [color=blue]b [color=green]c[/color] d[/color] e[/color]",
+     "a b c d e", "rrbbgbbrr"),
+    ("md", "[color=red][color=blue]b[/color][/color]", "b", "b"),
+    ("md", "[color=red]a[/color] [color=red]b [color=blue]c[/color][/color]",
+     "a b c", "r.rrb"),
+    ("html", _span("red") + "a " + _span("blue") + "b</span> c</span>",
+     "a b c", "rrbrr"),
+])
+def test_styling_nested_same_style(syntax, text, visible, colors):
+    # a style within another of the same style (e.g. a color within another)
+    # is given to the characters it's on, those around it keeping the other
+    from psychopy.visual.textbox2.textbox2 import Styling
+
+    names = {'r': (1, 0, 0), 'g': (0, 0.5, 0), 'b': (0, 0, 1)}  # (as named)
+    got, styles = Styling(text, syntax=syntax).getVisibleTextAndStyling()
+    assert got == visible
+    for i, name in enumerate(colors):
+        if name == '.':
+            assert styles['color'][i] is None, i
+        else:
+            assert np.allclose(styles['color'][i][:3], names[name], atol=0.01), i
+
+
+def test_styling_nested_same_tags():
+    # html tags within the same tags are taken out, the text between keeping
+    # their style
+    from psychopy.visual.textbox2.textbox2 import Styling
+
+    got, styles = Styling(
+        "<b>a <b>b</b> c</b> d", syntax="html").getVisibleTextAndStyling()
+    assert got == "a b c d"
+    assert [bool(b) for b in styles['bold']] == [True] * 5 + [False] * 2
+
+
 def test_font_manager():
         # Create a font manager
         mgr = FontManager()
