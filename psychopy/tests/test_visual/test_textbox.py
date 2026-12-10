@@ -1956,6 +1956,16 @@ def test_styling_list_color(text, visible, colors):
     # and what can't be read is grey (e.g. as it's being typed), not an error
     ("[color=notacolor]a[/color]", "rgb", (.5, .5, .5, 1)),
     ("[color=[1,0,0]]a[/color]", None, (.5, .5, .5, 1)),
+    # as is a list of the wrong length (not fully transparent, or cut short)
+    ("[color=[1,0]]a[/color]", "rgb", (.5, .5, .5, 1)),
+    ("[color=[1,0] space=rgb1]a[/color]", "rgb255", (.5, .5, .5, 1)),
+    ("[color=[1,0,0,1,0]]a[/color]", "rgb1", (.5, .5, .5, 1)),
+    ("[color=[]]a[/color]", "rgb1", (.5, .5, .5, 1)),
+    # (but a level, a color and a color with opacity are read)
+    ("[color=[0]]a[/color]", "rgb1", (0, 0, 0, 1)),
+    ("[color=0]a[/color]", "rgb1", (0, 0, 0, 1)),
+    ("[color=(0, 0, 1)]a[/color]", "rgb1", (0, 0, 1, 1)),
+    ("[color=[0,0,1,0.5]]a[/color]", "rgb1", (0, 0, 1, .5)),
 ])
 def test_styling_color_space(text, colorSpace, color):
     # colors in markup without a space are in the textbox's color space

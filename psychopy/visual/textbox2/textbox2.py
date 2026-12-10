@@ -3430,8 +3430,17 @@ class Styling:
         it, else in `colorSpace` (names and hex are read as such in either). A
         color which can't be read in that space (e.g. a misspelt name, or
         markup part way through being typed) is read as a name, as it was
-        before spaces were used (giving the default grey if it isn't one)."""
+        before spaces were used (giving the default grey if it isn't one). So
+        is a list of values which isn't a level (1 value), a color (3) or a
+        color and opacity (4), which `Color` would read anyway (e.g. 2 values
+        as fully transparent, so the text couldn't be seen)."""
         space = space or self.colorSpace or "named"
+        try:
+            values = literal_eval(color.strip())
+        except Exception:
+            values = None  # (not a list or number, e.g. a name)
+        if isinstance(values, (list, tuple)) and len(values) not in (1, 3, 4):
+            return Color(color, "named").render('rgba1')
         try:
             col = Color(color, space)
             if col.valid:
