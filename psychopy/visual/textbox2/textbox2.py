@@ -1184,7 +1184,6 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         # values this layout depends on, stored once it's done
         layoutKey = self._getLayoutKey()
 
-        rgb = self._glyphColor
         font = self.glFont
 
         # the vertices are initially pix (natural for freetype)
@@ -1649,13 +1648,59 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             raise ValueError("Unknown lineBreaking option ({}) is"
                 "specified.".format(self._lineBreaking))
 
+        self._finishLayout(
+            layoutKey, len(visible_text), charVertices, charTexcoords,
+            lineNs, customColors, _lineBottoms, _lineWidths,
+            penY=current[1], alphaCorrection=alphaCorrection,
+            fit=(fitWidth, fitHeight))
+
+    def _finishLayout(self, layoutKey, nChars, charVertices, charTexcoords,
+                      lineNs, customColors, _lineBottoms, _lineWidths,
+                      penY, alphaCorrection, fit):
+        """Finish laying the text out from where each character has been
+        placed: make the arrays drawn from, add render-only characters, fit
+        the textbox to the text (if it does), align the text in the content
+        box and store the vertices and lines (see `_layoutText`).
+
+        Parameters
+        ----------
+        layoutKey : tuple
+            Values the text was laid out according to (see `_getLayoutKey`).
+        nChars : int
+            Number of characters in the text (each has a quad, before any
+            render-only characters, see `_renderChars`).
+        charVertices : list[float]
+            Corners of each character's quad (x, y of each, flattened), in
+            pix from the top left of the text, y up.
+        charTexcoords : list[float]
+            Texture coordinates of each corner (likewise).
+        lineNs : list[int]
+            Line each character is on.
+        customColors : list[tuple]
+            (index, rgba) of each character with a color of its own.
+        _lineBottoms : list[float]
+            Baseline of each line.
+        _lineWidths : list[float]
+            Where each line's text is seen to end, for aligning it.
+        penY : float
+            Baseline the last character was placed on (where the text is
+            taken to end if there are no lines).
+        alphaCorrection : float
+            Correction to glyph widths (see `_layoutText`).
+        fit : tuple[bool, bool]
+            Whether the textbox fits the width and height of its text.
+        """
+        rgb = self._glyphColor
+        font = self.glFont
+        fitWidth, fitHeight = fit
+
         # make arrays of the values gathered for each character
-        nVerts = len(visible_text) * 4
+        nVerts = nChars * 4
         vertices = np.array(
             charVertices, dtype=np.float32).reshape((nVerts, 2))
         self._texcoords = np.array(
             charTexcoords, dtype=np.double).reshape((nVerts, 2))
-        charColors = np.empty((len(visible_text), 4), dtype=np.double)
+        charColors = np.empty((nChars, 4), dtype=np.double)
         charColors[:] = rgb
         for i, color in customColors:
             charColors[i] = color
@@ -1670,13 +1715,14 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
                 y=rend['current'][1],
                 vertices=vertices,
                 glyph=rend['glyph'],
-                alphaCorrection=alphaCorrection
+                alphaCorrection=alphaCorrection,
+                color=rend.get('color'),
             )
 
         # a textbox which fits its text takes the size of its text (in the
         # dimensions it fits), which the text is then aligned in
         if fitWidth or fitHeight:
-            lastLine = min(_lineBottoms) if len(_lineBottoms) else current[1]
+            lastLine = min(_lineBottoms) if len(_lineBottoms) else penY
             textSize = (max(_lineWidths, default=0), -(lastLine + font.descender))
             if self._fitToText(textSize):
                 layoutKey = self._getLayoutKey()
@@ -1687,7 +1733,7 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             if len(_lineBottoms):
                 lastLine = min(_lineBottoms)
             else:
-                lastLine = current[1]
+                lastLine = penY
             if self.alignment[1] == "bottom":
                 # Work out how much we need to adjust by for the bottom base line to sit at the bottom of the content box
                 adjustY = lastLine + self.contentBox._size.pix[1]
@@ -2195,12 +2241,16 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         else:
             return self.box.overlaps(polygon)
 
-    def _addRenderOnlyChar(self, x, y, vertices, glyph, alphaCorrection=1):
+    def _addRenderOnlyChar(self, x, y, vertices, glyph, alphaCorrection=1,
+                           color=None):
         """
         Add a character which is drawn but not actually part of the text (e.g.
         a hyphen where a word is broken), after the characters of the text so
-        that theirs are still found by their index in the text
+        that theirs are still found by their index in the text. It's drawn in
+        `color` (rgba, 0:1), or the color of the text if that's None.
         """
+        if color is None:
+            color = self._glyphColor
         # Get coordinates of glyph texture
         self._texcoords = np.vstack([
             self._texcoords,
@@ -2222,14 +2272,7 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             [right, bot],
             [right, top],
         ])
-        # Make same colour as other text
-        self._colors = np.vstack([
-            self._colors,
-            self._glyphColor,
-            self._glyphColor,
-            self._glyphColor,
-            self._glyphColor,
-        ])
+        self._colors = np.vstack([self._colors, color, color, color, color])
 
         return vertices
 
