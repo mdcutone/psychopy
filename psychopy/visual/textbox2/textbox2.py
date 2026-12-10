@@ -1988,30 +1988,33 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
                     "current": (hyphenX + shift, baseline),
                     "glyph": hyphen,
                 })
-            # the caret goes before each character on the side it's read from
-            # (its right if it's read right to left), the characters of a
-            # cluster (e.g. lam-alef) sharing its width between them
+            # the caret goes just after the character before it, on the side
+            # that's read last (its left if it's read right to left), so it's
+            # beside what's just been typed, even where text read left to
+            # right meets text read right to left; at the start of a line, it
+            # goes before the first character, on the side that's read first.
+            # The characters of a cluster (e.g. lam-alef) share its width.
             for first, x in clusterX.items():
                 nInCluster = shaped.clusterEnd(first) - first
                 width = spacedWidths[first]
                 readRtl = shaped.levels[first] % 2
-                for k in range(nInCluster):
+                for k in range(nInCluster + 1):
+                    i = first + k  # (index after k of the cluster's characters)
+                    if k == 0:
+                        if i != start:
+                            continue  # (it's after the character before)
+                    elif not (i < end or (i == n and text[n - 1] != '\n')):
+                        continue  # (it's at the start of the next line)
                     if readRtl:
                         offset = width * (nInCluster - k) / nInCluster
                     else:
                         offset = width * k / nInCluster
-                    caretX[first + k] = x + shift + offset
-                    caretLines[first + k] = lineN
-            # and after the end of the text at the end of its last line as
-            # it's read (spaces ending it included), or the start of an empty one
-            if end == n:
+                    caretX[i] = x + shift + offset
+                    caretLines[i] = lineN
+            # (or at the start of an empty line, if the text ends with one)
+            if start == end == n:
+                caretX[n] = 0.0
                 caretLines[n] = lineN
-                if start == end:
-                    caretX[n] = 0.0
-                elif rtl:
-                    caretX[n] = shift
-                else:
-                    caretX[n] = pen + shift
             # quads of each character
             for first, x in clusterX.items():
                 x = x + shift
@@ -2263,7 +2266,10 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
 
         Text which is shaped (see `_layoutShaped`) sets this, as a character
         may have no quad of its own (e.g. the second of a ligature), and the
-        caret goes on the right of a character read right to left. These are
+        caret goes after the character before it on the side that's read last
+        (its left if it's read right to left), which isn't always beside the
+        character after it (where text read left to right meets text read
+        right to left). These are
         stored relative to the content box as the text's vertices are, and
         converted in the same way, so they're correct wherever the textbox has
         since moved (or scrolled) to, and however it's turned or flipped.

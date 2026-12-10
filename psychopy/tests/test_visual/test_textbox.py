@@ -1809,19 +1809,49 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         quads = self._layOutArabic("fi", font="Noto Sans")
         assert self._clusterStarts() == [0, 0]
         xs = self._caretXs()
-        # (after the end of the text, the caret is at the left of the line,
-        # where a paragraph read right to left ends)
-        assert quads[0, :, 0].min() <= xs[0] < xs[1] < quads[0, :, 0].max()
+        assert xs[0] < xs[1] < xs[2]
+        assert xs[0] == pytest.approx(quads[0, :, 0].min(), abs=3)
+        assert xs[2] == pytest.approx(quads[0, :, 0].max(), abs=3)
 
     def test_rtl_caret_numbers(self):
-        # the caret goes on to the right through numbers in right-to-left text
+        # the caret goes on to the right through numbers in right-to-left text,
+        # after each digit on its right
         text = "عندك 12 جملة"
         quads = self._layOutArabic(text)
         xs = self._caretXs()
         one, two = text.index('1'), text.index('2')
-        assert xs[one] < xs[two]
-        assert xs[one] == pytest.approx(quads[one, :, 0].min(), abs=3)
-        assert xs[two] == pytest.approx(quads[two, :, 0].min(), abs=3)
+        assert xs[two] < xs[two + 1]
+        assert xs[two] == pytest.approx(quads[one, :, 0].max(), abs=3)
+        assert xs[two + 1] == pytest.approx(quads[two, :, 0].max(), abs=3)
+        # (before the number, it's after the space before it, which is read
+        # right to left, so on its left: the right of the number)
+        assert xs[one] == pytest.approx(xs[two + 1], abs=3)
+
+    @pytest.mark.parametrize('typed', ["abc", "12"])
+    def test_rtl_caret_follows_typing(self, typed):
+        # typing text read left to right into text read right to left, the
+        # caret stays just after what's typed (on its right), and goes back
+        # to after the last Arabic letter typed (on its left)
+        self.textbox.editable = True
+        self._layOutArabic("سلام ")
+        for char in typed:
+            self.textbox._onText(char)
+            self.textbox.draw()
+            i = self.textbox.caret.index - 1
+            quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+            caretX = self.textbox.caret.vertices[0, 0]
+            assert caretX == pytest.approx(quads[i, :, 0].max(), abs=3), char
+            # (on the right of everything typed so far, whose ink may reach
+            # a little past where the next character goes)
+            start = len("سلام ")
+            assert caretX > quads[start:i + 1, :, 0].mean(axis=1).max()
+        for char in " د":
+            self.textbox._onText(char)
+        self.textbox.draw()
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        caretX = self.textbox.caret.vertices[0, 0]
+        dal = len(self.textbox._text) - 1
+        assert caretX == pytest.approx(quads[dal, :, 0].min(), abs=3)
 
     @pytest.mark.parametrize('flipHoriz', [False, True])
     @pytest.mark.parametrize('alignment', ['top left', 'center', 'bottom right'])
