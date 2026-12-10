@@ -1853,6 +1853,133 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         dal = len(self.textbox._text) - 1
         assert caretX == pytest.approx(quads[dal, :, 0].min(), abs=3)
 
+    def _press(self, key, times=1):
+        """Press a key which moves the caret (drawn after each, as when
+        typed), returning where the caret is after each press: (x on screen,
+        row, index)."""
+        after = []
+        for _ in range(times):
+            self.textbox._onCursorKeys(key)
+            self.textbox.draw()
+            caret = self.textbox.caret
+            after.append((caret.vertices[0, 0], caret.row, caret.index))
+        return after
+
+    @pytest.mark.parametrize('flipHoriz', [False, True])
+    def test_rtl_arrows_move_on_screen(self, flipHoriz):
+        # the arrow keys move the caret the way they point on screen, a place
+        # at a time, through text read either way, and each place in the text
+        # is gone to going one way or the other (where text read left to right
+        # meets text read right to left, places are in two places)
+        text = "سلام abc دنيا"
+        self._layOutArabic(text, flipHoriz=flipHoriz, alignment='center')
+        self.textbox.editable = True
+        n = len(text)
+        presses = 2 * n + 4
+        for key, way in (('MOTION_LEFT', -1), ('MOTION_RIGHT', 1)):
+            # (from one end to the other)
+            self._press(('MOTION_RIGHT' if way < 0 else 'MOTION_LEFT'), presses)
+            start = self.textbox.caret.vertices[0, 0]
+            after = self._press(key, presses)
+            xs = np.array([start] + [x for x, _, _ in after])
+            assert {row for _, row, _ in after} == {0}
+            steps = np.diff(xs)
+            moved = np.flatnonzero(steps * way > 0.01)
+            # (moving each press until the end, then staying there)
+            assert len(moved) and np.all(moved == np.arange(len(moved)))
+            assert np.allclose(steps[len(moved):], 0)
+            visited = {index for _, _, index in after[:len(moved)]}
+            if key == 'MOTION_LEFT':
+                visitedLeft = visited
+        assert visitedLeft | visited == set(range(n + 1))
+
+    @pytest.mark.parametrize('typed, expected', [
+        ('x', "سلام xabc دنيا"),
+        ('ب', "سلام abcب دنيا"),
+    ])
+    def test_rtl_arrows_between_runs(self, typed, expected):
+        # where a word read left to right meets text read right to left, the
+        # caret can be put beside either of them, and what's typed goes where
+        # the caret is drawn, whichever way it's read
+        text = "سلام abc دنيا"
+        # (aligned right, so what's right of the caret stays put as it's typed)
+        self._layOutArabic(text, alignment='top right')
+        self.textbox.editable = True
+        self.textbox.caret.index = 0
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        a, c = text.index('a'), text.index('c')
+        # (left from the start, the caret goes to the right of "abc", then
+        # through it, to its left)
+        after = self._press('MOTION_LEFT', 9)
+        xs = [x for x, _, _ in after]
+        rightOfC = int(np.argmin(np.abs(np.array(xs) - quads[c, :, 0].max())))
+        leftOfA = int(np.argmin(np.abs(np.array(xs) - quads[a, :, 0].min())))
+        assert rightOfC < leftOfA
+        assert xs[rightOfC] == pytest.approx(quads[c, :, 0].max(), abs=3)
+        assert xs[leftOfA] == pytest.approx(quads[a, :, 0].min(), abs=3)
+        # (back to the left of "abc", from its left, so beside the space
+        # there, read right to left)
+        self._press('MOTION_RIGHT', len(after) - 1 - leftOfA)
+        caretX = self.textbox.caret.vertices[0, 0]
+        assert caretX == pytest.approx(quads[a, :, 0].min(), abs=3)
+        self.textbox._onText(typed)
+        self.textbox.draw()
+        assert self.textbox.text == expected
+        # (where the caret was, and the caret is after it)
+        i = expected.index(typed)
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        assert quads[i, :, 0].max() == pytest.approx(caretX, abs=3)
+        assert self.textbox.caret.index == i + 1
+
+    def test_rtl_arrows_go_on_to_next_line(self):
+        # at the left of a line of text read right to left, the left arrow
+        # goes on to the right of the next line, and through every place in
+        # the text in order
+        text = "كتب الولد رسالة طويلة جدا إلى صديقه"
+        self._layOutArabic(text, alignment='top right')
+        self.textbox.editable = True
+        assert max(self.textbox._lineNs) >= 1
+        self.textbox.caret.index = 0
+        after = self._press('MOTION_LEFT', 2 * len(text))
+        indices = [index for _, _, index in after]
+        assert indices[:len(text)] == list(range(1, len(text) + 1))
+        rows = [row for _, row, _ in after]
+        assert rows == sorted(rows)
+        for k in np.flatnonzero(np.diff(rows)) + 1:
+            # (the first place on a new line is its rightmost)
+            row = rows[k]
+            xs = [x for x, r, _ in after if r == row]
+            assert after[k][0] == pytest.approx(max(xs))
+        # and the right arrow goes back the same way
+        back = self._press('MOTION_RIGHT', 2 * len(text))
+        assert [index for _, _, index in back][:len(text)] == \
+            list(range(len(text) - 1, -1, -1))
+
+    def test_rtl_arrows_up_down(self):
+        # up and down go to the nearest place on the line above or below, or
+        # the start or end of the text from the first or last line
+        text = "كتب الولد رسالة طويلة جدا إلى صديقه"
+        self._layOutArabic(text, alignment='top right')
+        self.textbox.editable = True
+        lineNs = self.textbox._lineNs
+        lastRow = max(lineNs)
+        assert lastRow >= 1
+        caretXs = self._caretXs()
+        self.textbox.caret.index = 3
+        x0 = self.textbox.caret.vertices[0, 0]
+        [(x, row, index)] = self._press('MOTION_DOWN')
+        assert row == 1
+        onRow1 = [caretXs[i] for i in range(len(text))
+                  if lineNs[i] == 1 and i > 0 and lineNs[i - 1] == 1]
+        assert abs(x - x0) <= min(abs(np.array(onRow1) - x0)) + 0.01
+        [(_, row, _)] = self._press('MOTION_UP')
+        assert row == 0
+        [(_, _, index)] = self._press('MOTION_UP')
+        assert index == 0
+        self._press('MOTION_DOWN', lastRow)
+        [(_, row, index)] = self._press('MOTION_DOWN')
+        assert index == len(text)
+
     @pytest.mark.parametrize('flipHoriz', [False, True])
     @pytest.mark.parametrize('alignment', ['top left', 'center', 'bottom right'])
     def test_rtl_caret_between_chars(self, flipHoriz, alignment):
