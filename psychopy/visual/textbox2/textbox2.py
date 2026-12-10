@@ -1197,6 +1197,11 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             beside = self._charBeside(i, upstream)
             if beside is not None and self._charRtl[beside] == rtl:
                 return i
+        # or, at an end of a line, beside nothing (where what's typed is
+        # first or last on the line as it's read, so goes at that end)
+        for i, upstream in here:
+            if self._charBeside(i, upstream) is None:
+                return i
         return index
 
     def addCharAtCaret(self, char):
@@ -2031,7 +2036,7 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             # that's read last (its left if it's read right to left), so it's
             # beside what's just been typed, even where text read left to
             # right meets text read right to left; at the start of a line, it
-            # goes before the first character, on the side that's read first.
+            # goes at the end of the line it's read from (see below).
             # The characters of a cluster (e.g. lam-alef) share its width.
             # Put beside the character after it instead, it goes before that
             # character, on the side that's read first (which is elsewhere
@@ -2059,9 +2064,18 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             if start == end == n:
                 caretX[n] = 0.0
                 caretLines[n] = lineN
-            # (there's no character after the end of the text)
+            # the ends of the line as it's read (its right then its left if
+            # it's read right to left), which may not be beside its first and
+            # last characters (e.g. a line read right to left starting with a
+            # word read left to right): the caret goes at the start at the
+            # start of the line, and, put beside what's after it, at the end
+            # after the end of the text, as there's nothing there
+            right = pen if hyphenX is None else max(pen, hyphenX + hyphenWidth)
+            readFrom, readTo = (right, 0.0) if rtl else (0.0, right)
+            if start < end:
+                caretX[start] = readFrom + shift
             if end == n:
-                caretXDown[n] = caretX[n]
+                caretXDown[n] = readTo + shift if start < end else caretX[n]
             # quads of each character
             for first, x in clusterX.items():
                 x = x + shift
@@ -2245,34 +2259,25 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         # apply orientation
         self.vertices = (vertices * self.contentBox._size.pix).dot(self._rotationMatrix) / self.contentBox._size.pix
 
-        # where the caret goes at each index, aligned, on its line's baseline
-        # and relative to the content box as the vertices are, so that it's
-        # turned, flipped and moved with them (see `_caretX`)
+        # where the caret goes at each index in text which is shaped (as a
+        # character may have no quad of its own, e.g. the second of a
+        # ligature, and the caret goes after the character before it on the
+        # side that's read last, which isn't always beside the character after
+        # it): along its line, aligned, in the text's own frame (see
+        # `_toTextFrame`), beside the character before each index and then
+        # beside the one after it (see `Caret.upstream`), and the line it's on
         if caretX is None:
-            self._caretVertsRel = None
             self._caretLayoutX = None
             self._caretLines = None
         else:
-            # (after the character before each index, then before the one
-            # after it)
             if caretXDown is None:
                 caretXDown = caretX
             caretX = np.array([caretX, caretXDown], dtype=float)
             caretLines = np.asarray(caretLines, dtype=int)
             if lineAdjustX is not None:
                 caretX = caretX + lineAdjustX[caretLines]
-            # (aligned, as laid out, for moving the caret along its line)
             self._caretLayoutX = caretX
             self._caretLines = caretLines
-            if len(_lineBottoms):
-                caretY = np.asarray(_lineBottoms, dtype=float)[caretLines]
-            else:
-                caretY = np.full(len(caretLines), float(penY))
-            caretVerts = np.column_stack([caretX.ravel(), np.tile(caretY, 2)])
-            caretVerts = caretVerts / self.contentBox._size.pix + (-0.5, 0.5)
-            self._caretVertsRel = (
-                (caretVerts * self.contentBox._size.pix).dot(self._rotationMatrix)
-                / self.contentBox._size.pix)
 
         # store lines relative to the content box, so they move with it (see
         # `_lineBottoms` and `_lineWidths`)
@@ -2321,32 +2326,6 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             return rel.copy()
 
         return self.contentBox._vertices.pix[:, 0].min() + rel
-
-    @property
-    def _caretX(self):
-        """Where the caret goes along its line at each index in the text, in
-        'pix' (`np.ndarray`, 2 x ``len(text) + 1``: beside the character
-        before each index, then beside the one after it, see
-        `Caret.upstream`), or None if it goes by the quads of the characters
-        either side of it (see `Caret.vertices`).
-
-        Text which is shaped (see `_layoutShaped`) sets this, as a character
-        may have no quad of its own (e.g. the second of a ligature), and the
-        caret goes after the character before it on the side that's read last
-        (its left if it's read right to left), which isn't always beside the
-        character after it (where text read left to right meets text read
-        right to left). These are
-        stored relative to the content box as the text's vertices are, and
-        converted in the same way, so they're correct wherever the textbox has
-        since moved (or scrolled) to, and however it's turned or flipped.
-        """
-        self._ensureLayout()
-        rel = self.__dict__.get('_caretVertsRel')
-        if rel is None:
-            return None
-
-        return layout.Vertices(
-            rel, obj=self.contentBox, flip=self.flip).pix[:, 0].reshape(2, -1)
 
     @attributeSetter
     def ori(self, value):
@@ -2897,21 +2876,16 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
 
     def _onCursorKeys(self, key):
         """Called by the window when cursor/del/backspace... are received"""
-        # (in text which is shaped, the arrow keys move the caret the way they
+        # (up and down go to the place nearest the caret on the next line, and
+        # in text which is shaped, left and right move the caret the way they
         # point, whichever way the text it's in is read)
         self._ensureLayout()
         shaped = (self._isShaped
                   and self.__dict__.get('_caretLayoutX') is not None)
         if key == 'MOTION_UP':
-            if shaped:
-                self._moveCaretToLine(-1)
-            else:
-                self.caret.row -= 1
+            self._moveCaretToLine(-1)
         elif key == 'MOTION_DOWN':
-            if shaped:
-                self._moveCaretToLine(1)
-            else:
-                self.caret.row += 1
+            self._moveCaretToLine(1)
         elif key == 'MOTION_RIGHT':
             if shaped:
                 self._moveCaretAcross(1)
@@ -2931,9 +2905,15 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         elif key == 'MOTION_PREVIOUS_WORD':
             pass
         elif key == 'MOTION_BEGINNING_OF_LINE':
-            self.caret.char = 0
+            if shaped:
+                self._moveCaretToEndOfLine(start=True)
+            else:
+                self.caret.char = 0
         elif key == 'MOTION_END_OF_LINE':
-            self.caret.char = END_OF_THIS_LINE
+            if shaped:
+                self._moveCaretToEndOfLine(start=False)
+            else:
+                self.caret.char = END_OF_THIS_LINE
         elif key == 'MOTION_NEXT_PAGE':
             pass
         elif key == 'MOTION_PREVIOUS_PAGE':
@@ -2960,14 +2940,15 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         """Index of the character the caret is drawn beside in text which is
         shaped, at `index` and beside the character before it if `upstream`,
         else the one after (or None if there isn't one)."""
-        # (at the start of a line, the caret is beside the character after it
-        # either way, as the one before is on the line before, see
-        # `_layoutShaped`)
+        # (at the start of a line, it's at the end of the line it's read from,
+        # beside nothing, as the character before is on the line before, see
+        # `_layoutShaped`, as it is after the end of the text, put beside
+        # what's after it)
         if upstream and (
                 index == 0
                 or self._lineNs[index - 1] != self._caretLines[index]
                 or self._text[index - 1] == '\n'):
-            upstream = False
+            return None
         i = index - 1 if upstream else index
         if not 0 <= i < len(self._text):
             return None
@@ -3038,33 +3019,58 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         self._placeCaret(
             places, max(xs) if along < 0 else min(xs), -along)
 
+    def _moveCaretToEndOfLine(self, start):
+        """Move the caret in text which is shaped to an end of its line as
+        it's read, on screen: the `start` (its right, if it's read right to
+        left), else the end, whatever's beside it there."""
+        self._ensureLayout()
+        if self.__dict__.get('_caretLayoutX') is None:
+            return
+        caret = self.caret
+        caret.index = min(max(caret.index, 0), len(self._text))
+        line = caret.row
+        places = self._caretPlaces(line)
+        if not places:
+            return
+        xs = [place[0] for place in places]
+        x = max(xs) if self._lineRtl[line] == start else min(xs)
+        here = [place for place in places if abs(place[0] - x) < 0.01]
+        # (at the end itself, beside nothing, if it can be, so what's typed
+        # goes at the end, see `_insertIndex`)
+        here.sort(key=lambda place: (
+            self._charBeside(place[1], place[2]) is not None, not place[2]))
+        _, index, upstream = here[0]
+        caret.index = index
+        caret.upstream = upstream
+
     def _moveCaretToLine(self, delta):
-        """Move the caret in text which is shaped to the place nearest to it
-        on the line `delta` lines on (e.g. -1 for the line above), or to the
-        start or end of the text if there's no such line.
+        """Move the caret to the place nearest to it on the line `delta` lines
+        on (e.g. -1 for the line above), or to the start or end of the text if
+        there's no such line.
 
         Moved up or down again (and not moved otherwise since), it goes to the
         place nearest to where it was before the first move, so it doesn't
         drift along lines shorter than that.
         """
         self._ensureLayout()
-        if self.__dict__.get('_caretLayoutX') is None:
-            return
         n = len(self._text)
         caret = self.caret
         index = min(max(caret.index, 0), n)
-        x = self._caretLayoutX[0 if caret.upstream else 1, index]
+        caret.index = index
+        x = caret._foot()[0]
         goal = caret.__dict__.get('_goal')
         if goal is not None and goal[:2] == (index, caret.upstream):
             x = goal[2]
-        line = self._caretLines[index] + delta
+        line = caret.row + delta
         if line < 0:
             caret.index = 0
             return
-        if line >= len(self._lineRtl):
+        if line >= max(len(self._lineBottomsRel), 1):
             caret.index = n
             return
-        places = self._caretPlaces(line)
+        places = [(px, i, upstream)
+                  for onLine, px, i, upstream in self._caretPlacesInFrame()
+                  if onLine == line]
         if not places:
             return
         nearest = min(places, key=lambda place: abs(place[0] - x))[0]
@@ -3085,6 +3091,17 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         own = ((pix - centre) * glyphFlip).dot(self._rotationMatrix.T)
         size = self.contentBox._size.pix
         return own + (size[0] / 2, -size[1] / 2)
+
+    def _fromTextFrame(self, points):
+        """Points in the text's own frame (n x 2, see `_toTextFrame`) on
+        screen, in 'pix'."""
+        points = np.atleast_2d(np.asarray(points, dtype=float))
+        size = self.contentBox._size.pix
+        own = points - (size[0] / 2, -size[1] / 2)
+        glyphFlip = self._vertices._flip[0]
+        centre = self._vertices.pos.pix + np.multiply(
+            self._vertices.anchorAdjust, self._vertices.size.pix)
+        return own.dot(self._rotationMatrix) * glyphFlip + centre
 
     def _caretPlacesInFrame(self):
         """Every place the caret can be: a list of (line, x, index,
@@ -3113,7 +3130,7 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             caret = self.caret
             was = caret.index, caret.upstream
             caret.index = n
-            x = self._toTextFrame(caret.vertices[0])[0, 0]
+            x = caret._foot()[0]
             caret.index, caret.upstream = was
             line = max(len(self._lineBottomsRel) - 1, 0)
             places.append((line, x, n, True))
@@ -3567,8 +3584,9 @@ class Caret(ColorMixin):
         else:
             self.index = value
 
-    @property
-    def vertices(self):
+    def _foot(self):
+        """Where the caret stands (the bottom of it, on its line's baseline),
+        in the text's own frame (see `TextBox2._toTextFrame`)."""
         textbox = self.textbox
         textbox._ensureLayout()
         # check we have a caret index
@@ -3576,50 +3594,51 @@ class Caret(ColorMixin):
             self.index = len(textbox._text)
         if self.index < 0:
             self.index = 0
-        # Get vertices of caret based on characters and index
         ii = self.index
+        font = textbox.glFont
+        # (the content box goes from 0 to its width along the lines, and from
+        # 0 down to minus its height from its top)
+        width, height = textbox.contentBox._size.pix
         if textbox.vertices.shape[0] == 0:
             # If there are no chars, put caret at start position (determined by alignment)
             if textbox.alignment[1] == "bottom":
-                bottom = min(textbox.contentBox._vertices.pix[:, 1])
+                bottom = -height
             elif textbox.alignment[1] == "center":
-                bottom = (min(textbox.contentBox._vertices.pix[:, 1]) + max(textbox.contentBox._vertices.pix[:, 1]) - textbox.glFont.ascender - textbox.glFont.descender) / 2
+                bottom = (-height - font.ascender - font.descender) / 2
             else:
-                bottom = max(textbox.contentBox._vertices.pix[:, 1]) - textbox.glFont.ascender
+                bottom = -font.ascender
             if textbox.alignment[0] == "right":
-                x = max(textbox.contentBox._vertices.pix[:, 0])
+                x = width
             elif textbox.alignment[0] == "center":
-                x = (min(textbox.contentBox._vertices.pix[:, 0]) + max(textbox.contentBox._vertices.pix[:, 0])) / 2
+                x = width / 2
             else:
-                x = min(textbox.contentBox._vertices.pix[:, 0])
-        elif textbox._caretX is not None:
+                x = 0.0
+            return x, bottom
+        bottom = textbox._lineBottomsRel[self.row]
+        if textbox._caretLayoutX is not None:
             # where the layout says the caret goes (text which is shaped)
-            x = textbox._caretX[0 if self.upstream else 1][ii]
-            bottom = textbox._lineBottoms[self.row]
-        else:
-            # Otherwise, get caret position from character vertices
-            if self.index >= len(textbox._lineNs):
-                if len(textbox._lineBottomsRel) - 1 > textbox._lineNs[-1]:
-                    x = textbox._lineWidths[len(textbox._lineBottomsRel) - 1]
-                else:
-                    # If the caret is after the last char, position it to the right
-                    chrVerts = textbox._vertices.pix[range((ii-1) * 4, (ii-1) * 4 + 4)]
-                    x = chrVerts[2, 0]  # x-coord of left edge (of final char)
+            x = textbox._caretLayoutX[0 if self.upstream else 1, ii]
+        elif self.index >= len(textbox._lineNs):
+            if len(textbox._lineBottomsRel) - 1 > textbox._lineNs[-1]:
+                # (at the start of an empty line after the text)
+                x = textbox._lineWidthsRel[len(textbox._lineBottomsRel) - 1]
             else:
-                # Otherwise, position it to the left
-                chrVerts = textbox._vertices.pix[range(ii * 4, ii * 4 + 4)]
-                x = chrVerts[1, 0]  # x-coord of right edge
-            # Get top of this line
-            bottom = textbox._lineBottoms[self.row]
-        # Top will always be line bottom + font height
-        if self.textbox.flipVert:
-            top = bottom - self.textbox.glFont.size
+                # after the last character (the right of its quad)
+                x = textbox._toTextFrame(
+                    textbox._vertices.pix[(ii - 1) * 4 + 2])[0, 0]
         else:
-            top = bottom + self.textbox.glFont.size
-        return np.array([
-            [x, bottom],
-            [x, top]
-        ])
+            # before the character at the index (the left of its quad)
+            x = textbox._toTextFrame(textbox._vertices.pix[ii * 4 + 1])[0, 0]
+        return x, bottom
+
+    @property
+    def vertices(self):
+        """The ends of the caret (bottom then top), in 'pix': standing on its
+        line as high as the font, turned, flipped and moved as the text is."""
+        textbox = self.textbox
+        x, bottom = self._foot()
+        return textbox._fromTextFrame(
+            [[x, bottom], [x, bottom + textbox.glFont.size]])
 
 
 def _without(pattern):
