@@ -21,6 +21,7 @@ import ctypes
 import numpy as np
 import sys
 import psychopy.tools.opengl as gl
+import bisect
 import re
 import unicodedata
 import weakref
@@ -3298,11 +3299,9 @@ class Styling:
 
     def __init__(self, text, syntax="md", languageStyle="LTR"):
         self.text = text
-        # rolling tally of characters substituted when filtering for visible text
-        self.subadj = 0
-        self.adjustments = []
-        # maps indices in visible text to styles
-        self.indices = []
+        # where each character of the visible text is in the raw text (see
+        # `getVisibleTextAndStyling`)
+        self._origins = None
         # define regex patterns according to syntax (text is styled in the
         # order it's typed in, whatever direction it's read in, as it's put in
         # the order it's drawn in once it's laid out, see `_layoutShaped`)
@@ -3333,54 +3332,59 @@ class Styling:
                 r"<(?!(?:\/|b|i|span)).+?>(?P<content>.*?)<\/.+?>"
             ]
 
+    def _visibleOrigins(self):
+        """Index in the raw text of each character of the visible text."""
+        if self._origins is None:
+            self.getVisibleTextAndStyling()
+        return self._origins
+
     def raw2visible(self, index):
         """
         Convert an index in the raw text string to the same index in the visible text string
+
+        An index in styling markup (which isn't seen) is where the markup is
+        in the visible text.
 
         Parameters
         ----------
         index : int
             Index to convert
         """
-        # start off with index as is
-        target = index
-        # iterate through points where indices change: each is where some
-        # markup taken out of the text ends, where it was in the visible text
-        # and how much was taken out (these aren't in order where styles are
-        # nested)
-        for rawEnd, visibleIndex, nRemoved in self.adjustments:
-            if rawEnd <= index:
-                target -= nRemoved
-            elif rawEnd - nRemoved < index:
-                # (an index in markup is where the markup was)
-                return visibleIndex
-
-        return target
+        # (how many visible characters come before it, as characters stay in
+        # the order they're in)
+        return bisect.bisect_left(self._visibleOrigins(), index)
 
     def visible2raw(self, index):
         """
         Convert an index in the visible text string to the same index in the raw text string
 
+        An index after a visible character is just after it in the raw text
+        (so before any styling markup after it, and text typed there is styled
+        as that character is), and the start of the visible text is the start
+        of the raw text.
+
         Parameters
         ----------
         index : int
             Index to convert
         """
-        # start off with index as is
-        target = index
-        # iterate through points where indices change
-        for thisAdj in self.adjustments:
-            if thisAdj[1] < index:
-                target += thisAdj[2]
-            else:
-                break
+        origins = self._visibleOrigins()
+        index = min(max(index, 0), len(origins))
+        if index == 0:
+            return 0
 
-        return target
+        return origins[index - 1] + 1
 
-    
     def getVisibleTextAndStyling(self):
         """
         Get the visible text and matching styling arrays for this object's text..
+
+        Styling markup is taken out of the text one kind at a time (each
+        pattern, then each escape), and the characters of the content of each
+        bit of markup are given its style. Each character is followed through
+        each step back to where it is in the raw text, so styles nested in
+        others (e.g. ``[color=red]a **b** c[/color]``) are given to the
+        characters they're on, wherever the markup around them is.
 
         Returns
         -------
@@ -3390,127 +3394,62 @@ class Styling:
             Dict of numpy arrays, each with an entry per character in visible text, indicating the 
             state of that style for that character
         """
-        # reset indices and adjustment
-        self.subadj = 0
-        self.indices = []
-        self.adjustments = []
-        # start with raw text
-        visibleText = transformedText = self.text
-        # get matches for all patterns
-        matches = []
-        for style, pattern in self.patterns.items():
-            for match in re.finditer(
-                pattern=pattern,
-                string=transformedText
-            ):
-                # store their start index, style and the match object
-                matches.append(
-                    (match.start(), style, match)
-                )
-            # strip syntax
-            visibleText = re.sub(
-                pattern=pattern,
-                repl=r"\g<content>",
-                string=visibleText
-            )
-        # substitute escaped characters
-        for escape in self.escapes:
-            for match in re.finditer(
-                pattern=escape,
-                string=transformedText
-            ):
-                # store as with patterns, but with style as "escape"
-                matches.append(
-                    (match.start(), "escape", match)
-                )
-            # do substitution
-            visibleText = re.sub(
-                pattern=escape,
-                repl=r"\g<content>",
-                string=visibleText
-            )
-        # sort matches chronologically
-        matches.sort(
-            key=lambda item: item[0]
-        )
-        # map styles to index in visible text array
-        for _, style, match in matches:
-            self._processMatchIndices(style, match)
+        text = self.text
+        # where each character of `text` is in the raw text
+        origins = list(range(len(text)))
+        # each bit of markup: its style, the raw indices of its content and
+        # its value (its color, or True)
+        items = []
+        steps = list(self.patterns.items())
+        steps += [("escape", escape) for escape in self.escapes]
+        for style, pattern in steps:
+            # take the markup out, leaving its content (as `re.sub` with
+            # `\g<content>` does), keeping where each character came from
+            pieces = []
+            kept = []
+            last = 0
+            for match in re.finditer(pattern, text):
+                contentStart, contentEnd = match.span("content")
+                pieces.append(text[last:match.start()])
+                kept.extend(origins[last:match.start()])
+                pieces.append(text[contentStart:contentEnd])
+                kept.extend(origins[contentStart:contentEnd])
+                last = match.end()
+                if style == "escape":
+                    continue  # (no style, just an escaped character)
+                groups = match.groupdict()
+                value = True
+                if "color" in groups:
+                    # (a color space given in the markup, if the syntax has
+                    # them, else a named color)
+                    if "space" in groups:
+                        col = Color(groups["color"], groups["space"])
+                    else:
+                        col = Color(groups["color"], "named")
+                    value = col.render('rgba1')
+                items.append((style, origins[contentStart:contentEnd], value))
+            pieces.append(text[last:])
+            kept.extend(origins[last:])
+            text = "".join(pieces)
+            origins = kept
+        self._origins = origins
         # create by-character arrays for each style
         styling = {
-            style: [None] * len(visibleText)
+            style: [None] * len(text)
             for style in self.patterns
         }
-        # apply relevant information to arrays from indices
-        for item in self.indices:
-            for i in range(item['start'], item['end']):
-                if "color" in item:
-                    # create color object
-                    if "space" in item:
-                        col = Color(item['color'], item['space'])
-                    else:
-                        col = Color(item['color'], "named")
-                    # get value in rgb255
-                    styling[item['style']][i] = col.render('rgba1')
-                else:
-                    # otherwise apply boolean
-                    styling[item['style']][i] = True
-        
-        return visibleText, styling
-    
-    def _processMatchIndices(self, style, match):
-        """
-        Mark a region of text as needing a given styling
+        # apply each bit of markup to its characters which are seen, from the
+        # first to start to the last (so markup within other markup of the
+        # same style, e.g. a color within another, wins on its characters)
+        visibleIndex = {raw: i for i, raw in enumerate(origins)}
+        items.sort(key=lambda item: item[1][0] if item[1] else -1)
+        for style, rawIndices, value in items:
+            for raw in rawIndices:
+                i = visibleIndex.get(raw)
+                if i is not None:
+                    styling[style][i] = value
 
-        Parameters
-        ----------
-        style : string
-            Styling to apply to range, allowed values are:
-                - "color": A given color
-                - "bolditalic": Bold and italic
-                - "bold": Bold
-                - "italic": Italic
-                - "escape": No style, just apply index adjustment (for when an escaped char was subtituted)
-        match : re.Match
-            Regex match for the target area, including the syntax identifying it (e.g. 
-            "[color=red]some red text[/color]", not just "some red text")
-        """
-        # store style
-        item = {
-            'style': style
-        }
-        # get span of content within matched string
-        span = match.span("content")
-        start = match.start()
-        end = match.end()
-        # store where the match will be in visible text string
-        item['start'] = start + self.subadj
-        item['end'] = item['start'] + span[1] - span[0]
-        # adjust for characters removed from start
-        self.adjustments.append(
-            (span[0], item['start'], span[0] - start)
-        )
-        self.subadj -= span[0] - start
-        # adjust for characters removed from end
-        self.adjustments.append(
-            (end, item['end'], end - span[1])
-        )
-        self.subadj -= end - span[1]
-        # if adjusting for an escaped char, we're done now
-        if style == "escape":
-            return
-        # if we have a color, store it
-        try:
-            item['color'] = match.group("color")
-        except IndexError:
-            pass
-        # if we have a color space, store it
-        try:
-            item['space'] = match.group("space")
-        except IndexError:
-            pass
-        # store
-        self.indices.append(item)
+        return text, styling
 
 
 class PlaceholderText(TextBox2):

@@ -1832,6 +1832,28 @@ def test_styling_raw2visible():
         assert styling.raw2visible(styling.visible2raw(i)) == i
 
 
+@pytest.mark.parametrize('syntax, text, bold', [
+    ("md", "[color=red]a **b** c[/color]", "..x.."),
+    ("html", "<span style=\"color: red\">a <b>b</b> c</span>", "..x.."),
+    ("md", "**[color=red]a b c[/color]**", "xxxxx"),
+])
+def test_styling_nested(syntax, text, bold):
+    # styles within others are each given to the characters they're on
+    from psychopy.visual.textbox2.textbox2 import Styling
+
+    styling = Styling(text, syntax=syntax)
+    visible, styles = styling.getVisibleTextAndStyling()
+    assert visible == "a b c"
+    assert all(np.allclose(color, (1, 0, 0, 1)) for color in styles['color'])
+    assert ''.join('x' if b else '.' for b in styles['bold']) == bold
+    # (and indices are converted either way through the markup)
+    for i in range(len(visible) + 1):
+        assert styling.raw2visible(styling.visible2raw(i)) == i
+    raw = [styling.raw2visible(i) for i in range(len(text) + 1)]
+    assert raw[0] == 0 and raw[-1] == len(visible)
+    assert all(a <= b for a, b in zip(raw[:-1], raw[1:]))
+
+
 def test_font_manager():
         # Create a font manager
         mgr = FontManager()
