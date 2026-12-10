@@ -522,6 +522,45 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         textbox.reset()
         assert textbox.caret.index == len(textbox.text)
 
+    def test_delete_at_ends(self):
+        # delete takes away the character after the caret, even the first,
+        # and nothing at the end
+        textbox = self.textbox
+        textbox.editable = True
+        textbox.text = "hello"
+        textbox.caret.index = 0
+        textbox._onCursorKeys('MOTION_DELETE')
+        assert (textbox.rawText, textbox.caret.index) == ("ello", 0)
+        textbox.caret.index = 4
+        textbox._onCursorKeys('MOTION_DELETE')
+        assert (textbox.rawText, textbox.caret.index) == ("ello", 4)
+
+    def test_formatting_syntax_restyles(self):
+        # changing how styling is written styles the text already there again
+        # (and lays it out again), the caret staying where it is in the text
+        # as it's written
+        textbox = self.textbox
+        textbox.formattingSyntax = 'md'
+        textbox.text = "**ab** cd"
+        assert textbox.text == "ab cd"
+        assert textbox.caret.index == 5
+        textbox.draw()
+        assert len(textbox._vertices.pix) == 4 * 5
+        textbox.formattingSyntax = 'raw'
+        assert textbox.text == "**ab** cd"
+        assert textbox.caret.index == 9
+        textbox.draw()
+        assert len(textbox._vertices.pix) == 4 * 9
+        # (in markup which is then read as markup, the caret goes where the
+        # markup is)
+        textbox.caret.index = 1
+        textbox.formattingSyntax = 'md'
+        assert textbox.text == "ab cd"
+        assert textbox.caret.index == 0
+        textbox.caret.index = 2
+        textbox.formattingSyntax = 'html'
+        assert textbox.caret.index == 4  # (after "**ab", now it's seen)
+
     def test_basic(self):
         pass
 
@@ -1777,6 +1816,20 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
         caretX = self.textbox.caret.vertices[0, 0]
         assert caretX <= quads[:3, :, 0].min() + 3
+
+
+def test_styling_raw2visible():
+    # an index in the text as it's written is where it is in the text as it's
+    # seen, or where the markup is, if it's in markup
+    from psychopy.visual.textbox2.textbox2 import Styling
+
+    styling = Styling("x [color=red]ab[/color] y", syntax="md")
+    visible, _ = styling.getVisibleTextAndStyling()
+    assert visible == "x ab y"
+    expected = [0, 1, 2] + [2] * 11 + [3, 4] + [4] * 8 + [5, 6]
+    assert [styling.raw2visible(i) for i in range(26)] == expected
+    for i in range(len(visible) + 1):
+        assert styling.raw2visible(styling.visible2raw(i)) == i
 
 
 def test_font_manager():

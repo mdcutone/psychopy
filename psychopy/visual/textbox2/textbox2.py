@@ -1006,11 +1006,38 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         if hasattr(self, "_placeholder"):
             self._placeholder.languageStyle = value
         # style any text again, as it's styled according to this (and lay it
-        # out again, as it's laid out according to this), the caret staying
-        # where it is in it
-        if '_stylingObj' in self.__dict__:
-            self._setText(self.rawText)
+        # out again, as it's laid out according to this)
+        self._restyle()
         self._needLayout = True
+
+    @property
+    def formattingSyntax(self):
+        """How styling in the text is written: "md" (markdown-like, e.g.
+        ``**bold**``), "html" (e.g. ``<b>bold</b>``) or "raw" (no styling, the
+        text shown as it is). See `Styling`.
+        """
+        return self.__dict__.get('_formattingSyntax')
+
+    @formattingSyntax.setter
+    def formattingSyntax(self, value):
+        self.__dict__['_formattingSyntax'] = value
+        # style any text again, as it's styled according to this
+        self._restyle()
+
+    def _restyle(self):
+        """Style the text again (e.g. as how it's styled has changed), the
+        caret staying where it is in the text as it's written (e.g. if the
+        styling markup it's after is no longer read as markup, it's after
+        that markup still, now it's seen)."""
+        if '_stylingObj' not in self.__dict__:
+            return  # (no text yet)
+        caret = self.__dict__.get('caret')
+        if caret is not None:
+            rawIndex = self._stylingObj.visible2raw(self._caretIndex())
+        self._setText(self.rawText)
+        if caret is not None:
+            caret.index = min(
+                max(self._stylingObj.raw2visible(rawIndex), 0), len(self._text))
 
     @property
     def _isShaped(self):
@@ -1154,7 +1181,7 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
     def deleteCaretRight(self):
         """Deletes 1 character to the right of the caret"""
         index = self._caretIndex()
-        if index > 0:
+        if index < len(self._text):
             # get raw text
             rawText = self.rawText
             # get index of caret within raw text
@@ -3317,15 +3344,19 @@ class Styling:
         """
         # start off with index as is
         target = index
-        # iterate through points where indices change
-        for thisAdj in self.adjustments:
-            if thisAdj[0] <= index:
-                target -= thisAdj[2]
-            else:
-                break
+        # iterate through points where indices change: each is where some
+        # markup taken out of the text ends, where it was in the visible text
+        # and how much was taken out (these aren't in order where styles are
+        # nested)
+        for rawEnd, visibleIndex, nRemoved in self.adjustments:
+            if rawEnd <= index:
+                target -= nRemoved
+            elif rawEnd - nRemoved < index:
+                # (an index in markup is where the markup was)
+                return visibleIndex
 
         return target
-    
+
     def visible2raw(self, index):
         """
         Convert an index in the visible text string to the same index in the raw text string
