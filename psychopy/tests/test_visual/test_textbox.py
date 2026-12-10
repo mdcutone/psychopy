@@ -1980,6 +1980,135 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         [(_, row, index)] = self._press('MOTION_DOWN')
         assert index == len(text)
 
+    def _click(self, pix):
+        """Click (the left button) at a point on screen (pix), as the window
+        does when the pointer is pressed in the textbox."""
+        class Pointer:
+            units = 'pix'
+
+            def getPressed(self):
+                return [1, 0, 0]
+
+            def getPos(self):
+                return pix
+
+        self.textbox.mouse = Pointer()
+        self.textbox._onMouse()
+        self.textbox.draw()
+        return self.textbox.caret.index
+
+    def _across(self, i, f):
+        """Point on screen a fraction `f` of the way across the quad of
+        character i, from the left as it's laid out (half way up it)."""
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        tl, bl, br, tr = quads[i]
+        return bl + f * (br - bl) + 0.5 * (tl - bl)
+
+    @pytest.mark.parametrize('ori, flipHoriz', [(0, False), (30, False),
+                                                (0, True)])
+    def test_click_places_caret(self, ori, flipHoriz):
+        # clicking in the text puts the caret at the nearest place on the line
+        # (before a character, clicking its left, and after it its right),
+        # wherever the text is, however it's turned or flipped
+        text = "MOW HAWK\nWOMAN"
+        self.textbox.font = "Noto Sans"
+        self.textbox.text = text
+        self.textbox.units = 'height'
+        self.textbox.pos = (0.1, -0.1)
+        self.textbox.ori = ori
+        self.textbox.flipHoriz = flipHoriz
+        self.textbox.editable = True
+        self.textbox.draw()
+        for i, char in enumerate(text):
+            if char in ' \n':
+                continue
+            assert self._click(self._across(i, 0.2)) == i, i
+            after = self._click(self._across(i, 0.8))
+            assert after == i + 1, i
+        # past the end of a line, the caret goes to the end of the line
+        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+        last = text.index('\n') - 1
+        assert self._click(self._across(last, 3)) == last + 1
+        # and below the last line, to the nearest place on it
+        tl, bl, br = quads[len(text) - 1, :3]
+        assert self._click(br + 3 * (bl - tl)) == len(text)
+
+    @pytest.mark.parametrize('ori, flipHoriz', [(0, False), (30, False),
+                                                (0, True)])
+    def test_rtl_click_places_caret(self, ori, flipHoriz):
+        # in text which is shaped, clicking a character puts the caret before
+        # it on the side it's read from, and after it on the other (its right
+        # and left if it's read right to left), even where a character read
+        # left to right meets one read right to left
+        text = "سلام abc دنيا"
+        self._layOutArabic(
+            text, units='height', pos=(0.1, -0.1), ori=ori,
+            flipHoriz=flipHoriz, alignment='center')
+        self.textbox.editable = True
+        self.textbox.draw()
+        n = len(text)
+        # (where the caret's drawn on screen, before each character and
+        # after it, on its line, as Arabic glyphs may reach over their
+        # neighbours, so aren't where the caret goes between them)
+        rel = self.textbox._caretVertsRel
+        screen = layout.Vertices(
+            rel, obj=self.textbox.contentBox, flip=self.textbox.flip
+        ).pix.reshape(2, n + 1, 2)
+        for i, char in enumerate(text):
+            before = screen[1, i]  # (beside the character after the index)
+            after = screen[0, i + 1]  # (beside the character before it)
+            if np.allclose(before, after):
+                continue  # (no width, e.g. the second of a cluster)
+            assert self._click(before + 0.25 * (after - before)) == i, i
+            assert self._click(before + 0.75 * (after - before)) == i + 1, i
+        # where the caret's drawn is where it was clicked: just left of "abc",
+        # where typing a Latin letter puts it at the start of "abc"
+        a = text.index('a')
+        self._click(self._across(a, -0.1))
+        self.textbox._onText('x')
+        assert self.textbox.text == "سلام xabc دنيا"
+
+    def test_getCharAtPos(self):
+        # the character under a point (in the textbox's units, or those
+        # given), wherever the textbox is
+        text = "MOW HAWK"
+        self.textbox.font = "Noto Sans"
+        self.textbox.text = text
+        self.textbox.units = 'height'
+        self.textbox.pos = (0.1, -0.1)
+        self.textbox.ori = 30
+        self.textbox.draw()
+        for i, char in enumerate(text):
+            if char == ' ':
+                continue
+            pix = self._across(i, 0.5)
+            assert self.textbox.getCharAtPos(pix, units='pix') == i
+            height = layout.Position(pix, units='pix', win=self.win).height
+            assert self.textbox.getCharAtPos(height) == i
+        assert self.textbox.getCharAtPos((10, 10), units='pix') is None
+
+    def test_rtl_up_down_keep_column(self):
+        # moving down past a short line, the caret goes back to the place
+        # nearest to where it started on the next long one
+        text = "كتب الولد رسالة\nجدا\nإلى صديقه في المدينة"
+        self._layOutArabic(text, alignment='top right')
+        self.textbox.editable = True
+        caretXs = self._caretXs()
+        lineNs = self.textbox._lineNs
+        # (at the left of the first line, before its new line)
+        self.textbox.caret.index = text.index('\n')
+        x0 = self.textbox.caret.vertices[0, 0]
+        [(x1, row1, _)] = self._press('MOTION_DOWN')
+        assert row1 == 1 and x1 > x0 + 10  # (the short line's left)
+        [(x2, row2, _)] = self._press('MOTION_DOWN')
+        assert row2 == 2
+        onRow2 = np.array([caretXs[i] for i in range(len(text))
+                           if lineNs[i] == 2])
+        assert abs(x2 - x0) <= np.abs(onRow2 - x0).min() + 0.01
+        # (and back up to where it started)
+        self._press('MOTION_UP', 2)
+        assert self.textbox.caret.vertices[0, 0] == pytest.approx(x0)
+
     @pytest.mark.parametrize('flipHoriz', [False, True])
     @pytest.mark.parametrize('alignment', ['top left', 'center', 'bottom right'])
     def test_rtl_caret_between_chars(self, flipHoriz, alignment):

@@ -3041,13 +3041,22 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
     def _moveCaretToLine(self, delta):
         """Move the caret in text which is shaped to the place nearest to it
         on the line `delta` lines on (e.g. -1 for the line above), or to the
-        start or end of the text if there's no such line."""
+        start or end of the text if there's no such line.
+
+        Moved up or down again (and not moved otherwise since), it goes to the
+        place nearest to where it was before the first move, so it doesn't
+        drift along lines shorter than that.
+        """
         self._ensureLayout()
         if self.__dict__.get('_caretLayoutX') is None:
             return
         n = len(self._text)
         caret = self.caret
         index = min(max(caret.index, 0), n)
+        x = self._caretLayoutX[0 if caret.upstream else 1, index]
+        goal = caret.__dict__.get('_goal')
+        if goal is not None and goal[:2] == (index, caret.upstream):
+            x = goal[2]
         line = self._caretLines[index] + delta
         if line < 0:
             caret.index = 0
@@ -3055,14 +3064,93 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         if line >= len(self._lineRtl):
             caret.index = n
             return
-        x = self._caretLayoutX[0 if caret.upstream else 1, index]
         places = self._caretPlaces(line)
         if not places:
             return
         nearest = min(places, key=lambda place: abs(place[0] - x))[0]
         self._placeCaret(places, nearest, 0)
+        caret._goal = (caret.index, caret.upstream, x)
 
-    def getCharAtPos(self, pos):
+    def _toTextFrame(self, pix):
+        """Points on screen (`pix`, n x 2) in the text's own frame: in pix,
+        x from the left of the content box along the lines and y up from its
+        top, as the text is laid out (e.g. `_lineBottomsRel`), undoing where
+        the text is, and how it's turned and flipped."""
+        pix = np.atleast_2d(np.asarray(pix, dtype=float))
+        # (glyphs are drawn at (laid out).dot(rotation) * flip + centre, see
+        # `_updateVertices`)
+        glyphFlip = self._vertices._flip[0]
+        centre = self._vertices.pos.pix + np.multiply(
+            self._vertices.anchorAdjust, self._vertices.size.pix)
+        own = ((pix - centre) * glyphFlip).dot(self._rotationMatrix.T)
+        size = self.contentBox._size.pix
+        return own + (size[0] / 2, -size[1] / 2)
+
+    def _caretPlacesInFrame(self):
+        """Every place the caret can be: a list of (line, x, index,
+        upstream), x along the line in the text's own frame (see
+        `_toTextFrame`) and `upstream` as `Caret.upstream`."""
+        self._ensureLayout()
+        n = len(self._text)
+        if self.__dict__.get('_caretLayoutX') is not None:
+            # (text which is shaped says where, see `_layoutShaped`)
+            xs = self._caretLayoutX
+            return [
+                (int(self._caretLines[i]), xs[side, i], i, side == 0)
+                for i in range(n + 1) for side in (0, 1)]
+        # text laid out left to right: before each character (the left of its
+        # quad, as `Caret.vertices`), and after the end of the text
+        places = []
+        if n:
+            quads = self._toTextFrame(
+                self._vertices.pix[:n * 4]).reshape(n, 4, 2)
+            for i in range(n):
+                places.append((int(self._lineNs[i]), quads[i, 1, 0], i, True))
+        if n and self._text[-1] != '\n':
+            places.append((int(self._lineNs[-1]), quads[-1, 2, 0], n, True))
+        else:
+            # (at the start of an empty line, where the caret's drawn)
+            caret = self.caret
+            was = caret.index, caret.upstream
+            caret.index = n
+            x = self._toTextFrame(caret.vertices[0])[0, 0]
+            caret.index, caret.upstream = was
+            line = max(len(self._lineBottomsRel) - 1, 0)
+            places.append((line, x, n, True))
+        return places
+
+    def _caretPlaceAt(self, pix):
+        """The place the caret can be which is nearest to a point on screen
+        (`pix`): on the line it's on (or nearest to it), the place along it
+        nearest to it, as (index, upstream) (see `Caret.upstream`)."""
+        places = self._caretPlacesInFrame()
+        x, y = self._toTextFrame(pix)[0]
+        bottoms = self._lineBottomsRel
+        if len(bottoms):
+            font = self.glFont
+            # (how far the point is from each line, from its descender to its
+            # ascender)
+            away = [max(bottom + font.descender - y, 0,
+                        y - (bottom + font.ascender))
+                    for bottom in bottoms]
+            line = int(np.argmin(away))
+            onLine = [place for place in places if place[0] == line]
+            if onLine:
+                places = onLine
+        nearest = min(places, key=lambda place: abs(place[1] - x))[1]
+        here = [place for place in places if abs(place[1] - nearest) < 0.01]
+        if self.__dict__.get('_caretLayoutX') is not None:
+            # (where it's two places in the text, see `Caret.upstream`, the
+            # one beside the character on the side of the point, so what's
+            # clicked on, else beside the character before it)
+            side = np.sign(x - nearest) if abs(x - nearest) > 0.01 else 0
+            here.sort(key=lambda place: (
+                bool(side) and self._attachedSide(place[2], place[3]) != side,
+                not place[3]))
+        _, _, index, upstream = here[0]
+        return index, upstream
+
+    def getCharAtPos(self, pos, units=None):
         """Get the character index at a given position.
         
         This can be used to determine what character is under the specified 
@@ -3071,7 +3159,9 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         Parameters
         ----------
         pos : list, tuple
-            Position in stimulus units.
+            Position, in `units`.
+        units : str or None
+            Units of `pos`, or None for the stimulus' units.
 
         Returns
         -------
@@ -3081,21 +3171,20 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             the stimulus bounds.
             
         """
-        px, py = pos[0] * 2.0, pos[1] * 2.0   # why x2?
-
-        # read verticies in blocks of 4 (only the text's characters, which come
-        # before any which are only drawn, such as hyphens)
-        for i in range(0, len(self._text) * 4, 4):
-            # get the four corners of the character
-            charVertices = self.vertices[i:i + 4]
-            
-            x0, y0 = charVertices[0]  # top-left
-            x1, y1 = charVertices[2]  # bottom-right
-
-            # check if the mouse is within the bounds of the character
-            if x0 <= px <= x1 and y0 >= py >= y1:
-                toReturn = i // 4
-                return toReturn
+        self._ensureLayout()
+        n = len(self._text)
+        if not n:
+            return None
+        pix = layout.Position(
+            pos, units=units or self.units, win=self.win).pix
+        x, y = self._toTextFrame(pix)[0]
+        # (only the text's characters, which come before any which are only
+        # drawn, such as hyphens)
+        quads = self._toTextFrame(self._vertices.pix[:n * 4]).reshape(n, 4, 2)
+        for i in range(n):
+            xs, ys = quads[i, :, 0], quads[i, :, 1]
+            if xs.min() <= x <= xs.max() and ys.min() <= y <= ys.max():
+                return i
 
         return None
 
@@ -3110,11 +3199,11 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         buttons = self.mouse.getPressed()
         leftMbDn, middleMbDn, rightMbDn = buttons
         if leftMbDn:
-            # get the character index at the given position
-            charIdxAtPointer = self.getCharAtPos(self.mouse.getPos())
-
-            if charIdxAtPointer:
-                self.caret.index = charIdxAtPointer
+            # put the caret at the place nearest to the pointer
+            pix = layout.Position(
+                self.mouse.getPos(), units=self.mouse.units, win=self.win).pix
+            self.caret.index, upstream = self._caretPlaceAt(pix)
+            self.caret.upstream = upstream
 
     @property
     def hasFocus(self):
