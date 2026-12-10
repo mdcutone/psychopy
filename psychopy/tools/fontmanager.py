@@ -825,8 +825,16 @@ class TextureGlyph:
             return 0
 
 
+def _pathKey(fp):
+    """Compare paths of font files by this, which is the same for different
+    spellings of the same path (relative, or in another case on Windows)."""
+    return os.path.normcase(os.path.abspath(str(fp)))
+
+
 def findFontFiles(folders=(), recursive=True, currentDir=Path(".")):
-    """Search for font files in the folder (or system folders)
+    """Search for font files in the folder (or system folders), and in the
+    app's fonts, the user's fonts folder and the fonts folders of
+    `currentDir`.
 
     Parameters
     ----------
@@ -840,6 +848,10 @@ def findFontFiles(folders=(), recursive=True, currentDir=Path(".")):
     Returns
     -------
     list of pathlib.Path objects
+        Ordered from the least to the most specific folder (`folders` or the
+        system's, the app's, the user's, then `currentDir`'s), and by path
+        within each, so that adding them in order (see
+        `FontManager.addFontFile`) uses the most specific copy of a font.
     """
     searchPaths = folders
     if searchPaths is None or len(searchPaths)==0:
@@ -856,9 +868,12 @@ def findFontFiles(folders=(), recursive=True, currentDir=Path(".")):
             searchPaths = _OSXFontDirectories
         elif sys.platform.startswith('linux'):
             searchPaths = _X11FontDirectories
-    # make sure font paths is a list
-    if isinstance(searchPaths, tuple):
-        searchPaths = list(searchPaths)
+    # copy, so the lists given (or the ones above) aren't added to
+    searchPaths = list(searchPaths or [])
+    # always look inside the app
+    searchPaths.append(Path(prefs.paths['assets']) / "fonts")
+    # always look in the user folder (where Google fonts are saved)
+    searchPaths.append(prefs.paths['fonts'])
     # if local directory has a /fonts or /assets subdirectory, search those
     for localSubdir in (
         currentDir / "fonts",
@@ -866,16 +881,13 @@ def findFontFiles(folders=(), recursive=True, currentDir=Path(".")):
     ):
         if localSubdir.is_dir():
             searchPaths.append(localSubdir.absolute())
-    # always look inside the app
-    searchPaths.append(Path(prefs.paths['assets']) / "fonts")
-    # always look in the user folder
-    searchPaths.append(prefs.paths['fonts'])
     # search those folders
     fontPaths = []
     for thisFolder in searchPaths:
-        for file in FontFinder.getFolderFontFiles(thisFolder, recursive=recursive):
-            fontPaths.append(file)
-    
+        fontPaths.extend(sorted(
+            FontFinder.getFolderFontFiles(thisFolder, recursive=recursive),
+            key=str))
+
     return fontPaths
 
 
@@ -1049,6 +1061,9 @@ class FontManager():
     def addGoogleFont(self, fontName):
         """Add a font directly from the Google Font repository, saving it to the user prefs folder.
 
+        It's used rather than other copies of the font, e.g. one installed on
+        the system (see `addFontFile`).
+
         If the font has already been saved there, that copy is used. It
         can't be replaced while it's in use anyway: on Windows, a font file
         loaded by FreeType can't be written to.
@@ -1089,6 +1104,11 @@ class FontManager():
 
         If monospaceOnly is True, the font file will only be added if it is a
         monospace font.
+
+        If there's another copy of the font (a file with the same family and
+        style), the one added last is used, e.g. a font from
+        `addGoogleFont` rather than one installed on the system. Adding a file
+        again makes it the one used.
 
         Adding a Font to the FontManager is not persistent across runs of
         the script, so any extra font paths need to be added each time the
@@ -1145,12 +1165,17 @@ class FontManager():
         a monospace font (as only monospace fonts are currently supported by
         TextBox).
 
+        Fonts in fontDir are used rather than other copies of them which are
+        known already (see `addFontFile`).
+
         Adding fonts to the FontManager is not persistent across runs of
         the script, so any extra font paths need to be added each time the
         script starts.
         """
-        fontPaths = findFontFiles([fontDir], recursive=recursive)
-        return self.addFontFiles(fontPaths)
+        fontPaths = sorted(
+            FontFinder.getFolderFontFiles(fontDir, recursive=recursive),
+            key=str)
+        return self.addFontFiles(fontPaths, monospaceOnly)
 
     # Class methods for FontManager below this comment should not need to be
     # used by user scripts in most situations. Accessing them is okay.
@@ -1170,12 +1195,13 @@ class FontManager():
             fontInfos = self.getFontsMatching(name, bold, italic, fallback=True)
             if not fontInfos:
                 return False
-        # sort fonts by label so the chosen font isn't dependent on return order
-        fontInfos.sort(key=lambda info : info.label)
-        # make glfont from first of those found
+        # copies of the font are ordered from the one added last (see
+        # `addFontFile`), which is used
         fontInfo = fontInfos[0]
-        identifier = "{}_{}_{}_{}".format(
-            str(fontInfo), size, lineSpacing, float(rasterScale))
+        # the path tells copies apart, which have the same name
+        identifier = "{}_{}_{}_{}_{}".format(
+            str(fontInfo), fontInfo.path, size, lineSpacing,
+            float(rasterScale))
         glFont = self._glFonts.get(identifier)
         if glFont is None:
             glFont = GLFont(fontInfo.path, size, lineSpacing=lineSpacing,
@@ -1213,7 +1239,10 @@ class FontManager():
         return bold, italic
 
     def _createFontInfo(self, fp, fface):
-        """"""
+        """Make a `FontInfo` for the font file `fp` (opened as `fface`) and
+        put it first among the copies of its font (family and style), so it's
+        the one used. A file already known is moved there rather than added
+        again."""
         fns = (fface.family_name, fface.style_name)
         if fns in self.fontStyles:
             pass
@@ -1224,8 +1253,14 @@ class FontManager():
         styles_for_font_dict = FontManager._fontInfos.setdefault(
             fface.family_name, {})
         fonts_for_style = styles_for_font_dict.setdefault(fface.style_name, [])
+        key = _pathKey(fp)
+        for known in fonts_for_style:
+            if _pathKey(known.path) == key:
+                fonts_for_style.remove(known)
+                fonts_for_style.insert(0, known)
+                return known
         fi = FontInfo(fp, fface)
-        fonts_for_style.append(fi)
+        fonts_for_style.insert(0, fi)
         return fi
 
     def __del__(self):

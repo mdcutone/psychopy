@@ -1602,18 +1602,28 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
 
     # --- text laid out right to left, which is shaped ------------------------
 
-    def _layOutArabic(self, text, **attrs):
-        """Lay out some text in Arabic, in a font which has it, returning the
-        corners (pix) of each quad, render-only characters' after those of
-        the text's characters (n, 4, 2)."""
-        self.textbox.fontMGR.addGoogleFont("Noto Sans Arabic")
-        self.textbox.font = "Noto Sans Arabic"
+    def _layOutArabic(self, text, font="Noto Sans Arabic", **attrs):
+        """Lay out some text right to left (so it's shaped), in a Google font
+        (one with Arabic, unless given), returning the corners (pix) of each
+        quad, render-only characters' after those of the text's characters
+        (n, 4, 2)."""
+        self.textbox.fontMGR.addGoogleFont(font)
+        self.textbox.font = font
         for name, value in attrs.items():
             setattr(self.textbox, name, value)
         self.textbox.languageStyle = 'Arabic'
         self.textbox.text = text
         self.textbox.draw()
         return np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+
+    def _clusterStarts(self):
+        """Index of the first character of the cluster each character of the
+        textbox's text is in, as it's shaped in the textbox's font (which
+        characters are drawn together depends on the font)."""
+        from psychopy.visual.textbox2.shaping import ShapedText
+        return ShapedText(
+            self.textbox.glFont.hbFont, self.textbox._text, baseDir='R'
+        ).clusterStart
 
     @staticmethod
     def _wordSpans(text):
@@ -1646,15 +1656,31 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
 
     def test_rtl_quad_for_each_char(self):
         # each character has a quad of its own, before any other glyphs drawn:
-        # the first of a cluster drawn as one glyph (here lam-alef) has its
-        # glyph, the other has nothing
+        # the first of a cluster drawn as one glyph (here kasra-shadda, and
+        # lam-alef in fonts which draw it as one) has its glyph, the others
+        # have nothing
         text = "لا مُدَرِّسَةٌ"
         quads = self._layOutArabic(text)
         n = len(text)
         assert len(self.textbox._lineNs) == n
         assert len(quads) == n + len(self.textbox._renderChars)
-        assert np.ptp(quads[0, :, 0]) > 0
-        assert np.ptp(quads[1, :, 0]) == 0
+        clusterStarts = self._clusterStarts()
+        kasra = text.index("\u0650")
+        assert clusterStarts[kasra + 1] == kasra  # (the shadda after it)
+        for i in range(n):
+            if clusterStarts[i] != i:
+                assert np.ptp(quads[i, :, 0]) == 0, i
+            elif text[i] != ' ':
+                assert np.ptp(quads[i, :, 0]) > 0, i
+
+    def test_rtl_quad_is_main_glyph(self):
+        # in fonts which draw a letter's dots as a glyph of their own (as the
+        # Google copy of Noto Sans Arabic does teh marbuta's), the letter's
+        # quad is its own glyph, as tall as the letter, not its dots
+        text = "ة"
+        quads = self._layOutArabic(text)
+        heights = np.ptp(quads[:, :, 1], axis=1)
+        assert heights[0] == heights.max()
 
     def test_rtl_glyphs_as_shaped(self):
         # glyphs (diacritics included) are put just where HarfBuzz puts them
@@ -1668,18 +1694,23 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         buf.guess_segment_properties()
         buf.cluster_level = hb.BufferClusterLevel.MONOTONE_CHARACTERS
         hb.shape(font.hbFont, buf, {})
+        # each cluster's main glyph (the one which moves the pen along, or
+        # the first), which is its first character's quad
         expected = {}
+        advances = {}
         pen = 0.0
         for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
             glyph = font.glyphByIndex(info.codepoint)
-            # (one glyph to each cluster, in this word: each character but
-            # the kasra, which Noto draws with the shadda before it as one)
-            assert info.cluster not in expected
-            expected[info.cluster] = (
-                pen + pos.x_offset / 64 + glyph.offset[0],
-                pos.y_offset / 64 + glyph.offset[1])
+            if (info.cluster not in expected
+                    or pos.x_advance > advances[info.cluster]):
+                expected[info.cluster] = (
+                    pen + pos.x_offset / 64 + glyph.offset[0],
+                    pos.y_offset / 64 + glyph.offset[1])
+                advances[info.cluster] = pos.x_advance
             pen += pos.x_advance / 64
-        assert len(expected) >= len(word) - 1
+        # (each character but the shadda, which Noto draws with the kasra
+        # before it as one glyph)
+        assert len(expected) == len(word) - 1
         drawn = {i: (quads[i, :, 0].min(), quads[i, 0, 1]) for i in expected}
         for i in expected:
             for axis in (0, 1):
@@ -1711,28 +1742,30 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
             assert isRed == (i >= start), i
 
     def test_rtl_cluster_color(self):
-        # a glyph drawn for several characters (here lam-alef) is the color of
-        # the first of them
-        self._layOutArabic("[color=red]ل[/color]ا")
+        # a glyph drawn for several characters (here an fi ligature, in a run
+        # read left to right) is the color of the first of them
+        self._layOutArabic("[color=red]f[/color]i", font="Noto Sans")
+        assert self._clusterStarts() == [0, 0]
         colors = np.asarray(self.textbox._colors).reshape(-1, 4, 4)
         assert np.allclose(colors[0, :, :3], (1, 0, 0))
 
     def test_language_style_after_text(self):
         # setting the language style lays out the text already there again
+        # (seen by which way the letters go)
         self.textbox.fontMGR.addGoogleFont("Noto Sans Arabic")
         self.textbox.font = "Noto Sans Arabic"
-        self.textbox.text = "لا"
-        self.textbox.draw()
-        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
-        assert np.ptp(quads[1, :, 0]) > 0  # (alef drawn on its own)
+        self.textbox.text = "بت"
+
+        def firstOnLeft():
+            self.textbox.draw()
+            quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
+            return quads[0, :, 0].mean() < quads[1, :, 0].mean()
+
+        assert firstOnLeft()
         self.textbox.languageStyle = 'Arabic'
-        self.textbox.draw()
-        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
-        assert np.ptp(quads[1, :, 0]) == 0  # (drawn with lam)
+        assert not firstOnLeft()
         self.textbox.languageStyle = 'LTR'
-        self.textbox.draw()
-        quads = np.asarray(self.textbox._vertices.pix).reshape(-1, 4, 2)
-        assert np.ptp(quads[1, :, 0]) > 0
+        assert firstOnLeft()
 
     def test_rtl_long_word_broken(self):
         # a word too long for a line is broken across lines, not between a
@@ -1771,11 +1804,14 @@ class Test_textbox(_TestColorMixin, _TestUnitsMixin, _TestBoilerplateMixin, _Tes
         assert xs[-1] == pytest.approx(quads[len(text) - 1, :, 0].min(), abs=3)
 
     def test_rtl_caret_in_ligature(self):
-        # in a glyph drawn for several characters (lam-alef), the caret goes
-        # part way across it
-        self._layOutArabic("لا")
+        # in a glyph drawn for several characters (here an fi ligature, in a
+        # run read left to right), the caret goes part way across it
+        quads = self._layOutArabic("fi", font="Noto Sans")
+        assert self._clusterStarts() == [0, 0]
         xs = self._caretXs()
-        assert xs[0] > xs[1] > xs[2]
+        # (after the end of the text, the caret is at the left of the line,
+        # where a paragraph read right to left ends)
+        assert quads[0, :, 0].min() <= xs[0] < xs[1] < quads[0, :, 0].max()
 
     def test_rtl_caret_numbers(self):
         # the caret goes on to the right through numbers in right-to-left text

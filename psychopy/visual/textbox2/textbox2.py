@@ -1786,10 +1786,12 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
 
         As for text laid out left to right, the first ``len(text)`` quads are
         those of the characters of the text, so each character's is found by
-        its index. A character's quad is the first glyph of its cluster (see
-        `ShapedText`) if it's the first character of it, or nothing (no width)
-        if not (e.g. the alef of lam-alef, or a '\\n'). Any other glyphs of a
-        cluster are drawn as render-only characters (see `_renderChars`).
+        its index. A character's quad is the main glyph of its cluster (see
+        `ShapedText`), the one which moves the pen along, if it's the first
+        character of it, or nothing (no width) if not (e.g. the alef of
+        lam-alef, or a '\\n'). Any other glyphs of a cluster (e.g. a letter's
+        dots, in fonts which draw them on their own) are drawn as render-only
+        characters (see `_renderChars`).
 
         Parameters
         ----------
@@ -2015,14 +2017,19 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
                 x = x + shift
                 glyphs = shaped.glyphs[first]
                 color = colors[first] if colors is not None else None
+                # the character's own glyph is the one which moves the pen
+                # along (a letter, not dots or a mark drawn as a glyph of their
+                # own, as some fonts do), or the first if none does
+                main = max(range(len(glyphs)),
+                           key=lambda k: glyphs[k].xAdvance, default=0)
                 local = 0.0
                 for k, shapedGlyph in enumerate(glyphs):
                     glyph = font.glyphByIndex(shapedGlyph.index)
                     gx = x + local + shapedGlyph.xOffset
                     gy = baseline + shapedGlyph.yOffset
                     local += shapedGlyph.xAdvance
-                    if k:
-                        # (glyphs other than the first of a cluster)
+                    if k != main:
+                        # (the cluster's other glyphs)
                         self._renderChars.append({
                             "line": lineN,
                             "current": (gx, gy),
