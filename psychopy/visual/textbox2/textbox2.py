@@ -3319,11 +3319,15 @@ class Styling:
             # a pair of tags can be within another of the same style, as its
             # content can't have the opening tag of another in it, so the
             # innermost pair is matched first, see `getVisibleTextAndStyling`)
+            # (a color or space value is any characters other than brackets,
+            # and lists in brackets, e.g. `[color=[1,0,0] space=rgb]`, so it
+            # ends at its own tag's closing bracket)
             openColor = r"\[colou?r *="
+            value = r"(?:\[[^\[\]]*\]|[^\[\]])+?"
             self.patterns = {
                 'color': (
-                    r"\[colou?r *= *(?P<color>" + _without(openColor) + r")"
-                    r"(?: +space *= *(?P<space>" + _without(openColor) + r"))?\]"
+                    r"\[colou?r *= *(?P<color>" + value + r")"
+                    r"(?: +space *= *(?P<space>" + value + r"))?\]"
                     r"(?P<content>" + _without(openColor) + r")\[\/colou?r\]"),
                 'bolditalic': r"(?<![\*\\])\*\*\*(?P<content>[^\*]+?)\*\*\*(?!\*)",
                 'bold': r"(?<![\*\\])\*\*(?P<content>[^\*]+?)\*\*(?!\*)",

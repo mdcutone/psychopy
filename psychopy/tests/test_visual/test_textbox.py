@@ -1895,6 +1895,33 @@ def test_styling_nested_same_tags():
     assert [bool(b) for b in styles['bold']] == [True] * 5 + [False] * 2
 
 
+@pytest.mark.parametrize('text, visible, colors', [
+    # (colors as rgba1, None for none)
+    ("[color=[1,0,0] space=rgb]a[/color] b", "a b",
+     [(1, .5, .5, 1), None, None]),
+    ("[color=[255, 0, 0] space=rgb255]ab[/color]", "ab", [(1, 0, 0, 1)] * 2),
+    ("[colour = [1,0,0,0.5] space = rgba1]a[/colour]", "a", [(1, 0, 0, .5)]),
+    ("[color=red]a [color=[0,0,255] space=rgb255]b[/color] c[/color]", "a b c",
+     [(1, 0, 0, 1)] * 2 + [(0, 0, 1, 1)] + [(1, 0, 0, 1)] * 2),
+    ("[color=[0,0,255] space=rgb255]a [color=red]b[/color] c[/color]", "a b c",
+     [(0, 0, 1, 1)] * 2 + [(1, 0, 0, 1)] + [(0, 0, 1, 1)] * 2),
+])
+def test_styling_list_color(text, visible, colors):
+    # a color can be given in markdown as a list of values in a color space
+    from psychopy.visual.textbox2.textbox2 import Styling
+
+    styling = Styling(text, syntax="md")
+    got, styles = styling.getVisibleTextAndStyling()
+    assert got == visible
+    for i, color in enumerate(colors):
+        if color is None:
+            assert styles['color'][i] is None, i
+        else:
+            assert np.allclose(styles['color'][i], color, atol=0.01), i
+    for i in range(len(visible) + 1):
+        assert styling.raw2visible(styling.visible2raw(i)) == i
+
+
 def test_font_manager():
         # Create a font manager
         mgr = FontManager()
