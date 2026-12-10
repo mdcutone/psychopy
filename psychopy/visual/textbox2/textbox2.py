@@ -20,10 +20,9 @@ from ast import literal_eval
 import ctypes
 import numpy as np
 import sys
-from arabic_reshaper import ArabicReshaper
 import psychopy.tools.opengl as gl
-from bidi import algorithm as bidi
 import re
+import unicodedata
 import weakref
 
 from ..aperture import Aperture
@@ -42,6 +41,7 @@ from ..rect import Rect
 from ... import core, alerts, layout
 
 from psychopy.tools.linebreak import get_breakable_points, break_units
+from .shaping import ShapedText
 
 USE_LEGACY_GL = gl.USE_LEGACY_GL
 
@@ -144,26 +144,6 @@ codes = {'BOLD_START': u'\uE100',
 re_color_pattern = re.compile('<c=[^>]*>')
 _colorCache = {}
 
-# Building an `ArabicReshaper` parses its configuration each time, which costs
-# more than laying out the text, so one is shared by all `Styling` objects and
-# only built once arabic text is first used (see `_getArabicReshaper`)
-_arabicReshaper = None
-
-
-def _getArabicReshaper():
-    """Get the `ArabicReshaper` shared by all `Styling` objects, building it the
-    first time it's asked for.
-    """
-    global _arabicReshaper
-    if _arabicReshaper is None:
-        _arabicReshaper = ArabicReshaper(configuration={
-            'delete_harakat': False,  # if present, retain any diacritics
-            'shift_harakat_position': False  # shift by 1 to be compatible with the bidi algorithm
-        })
-
-    return _arabicReshaper
-
-
 def _overlongBreak(segment, charWidths, glyphWidths, lineMax, hyphenWidth=0):
     """Where to break a piece of text too wide for a line on its own (as with
     the default line breaking): at its first character after the first which
@@ -213,6 +193,48 @@ def _overlongBreak(segment, charWidths, glyphWidths, lineMax, hyphenWidth=0):
             keep = k
             break
     return keep
+
+
+def _breakableSegments(text, lineBreaking):
+    """Split text into the pieces a line can be broken between (as each line
+    breaking option does for text laid out left to right).
+
+    Parameters
+    ----------
+    text : str
+        The text.
+    lineBreaking : str
+        'default': lines can be broken after spaces (so each piece is a word
+        and the spaces after it) or a '-'; or 'uax14': by the Unicode line
+        breaking algorithm (UAX #14). Either way, a '\\n' ends a piece, and a
+        line.
+
+    Returns
+    -------
+    list[tuple[int, int]]
+        Start and end (excluded) of each piece, in order.
+    """
+    if not text:
+        return []
+    if lineBreaking == 'uax14':
+        segments = []
+        start = 0
+        for unit in break_units(text, list(get_breakable_points(text))):
+            segments.append((start, start + len(unit)))
+            start += len(unit)
+        return segments
+    if lineBreaking != 'default':
+        raise ValueError("Unknown lineBreaking option ({}) is"
+            "specified.".format(lineBreaking))
+    segments = []
+    start = 0
+    for i, char in enumerate(text):
+        after = text[i + 1] if i + 1 < len(text) else None
+        if after is None or char == '\n' or (
+                char in ' -' and after not in ' \n'):
+            segments.append((start, i + 1))
+            start = i + 1
+    return segments
 
 
 END_OF_THIS_LINE = 983349843
@@ -969,7 +991,11 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
     @property
     def languageStyle(self):
         """
-        How is text laid out? Left to right (LTR), right to left (RTL) or using Arabic layout rules?
+        How is text laid out? Left to right (LTR), or right to left (RTL or
+        Arabic, which are the same). Text laid out right to left is shaped (see
+        `_layoutShaped`), so Arabic letters join and diacritics are put where
+        the font puts them, and text read left to right within it (e.g.
+        numbers) is drawn left to right.
         """
         if hasattr(self, "_languageStyle"):
             return self._languageStyle
@@ -979,6 +1005,17 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         self._languageStyle = value
         if hasattr(self, "_placeholder"):
             self._placeholder.languageStyle = value
+        # style any text again, as it's styled according to this (and lay it
+        # out again, as it's laid out according to this)
+        if '_stylingObj' in self.__dict__:
+            self.text = self.rawText
+        self._needLayout = True
+
+    @property
+    def _isShaped(self):
+        """Whether the text is shaped (see `_layoutShaped`), as it's laid out
+        right to left (`bool`)."""
+        return str(self.languageStyle).lower() in ('rtl', 'arabic')
 
     @property
     def anchor(self):
@@ -1183,6 +1220,10 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
         """Lay the text out (see `_layout`)."""
         # values this layout depends on, stored once it's done
         layoutKey = self._getLayoutKey()
+        # text laid out right to left is shaped
+        if self._isShaped:
+            self._layoutShaped(layoutKey)
+            return
 
         font = self.glFont
 
@@ -1653,6 +1694,267 @@ class TextBox2(BaseVisualStim, PointerMixin, DraggingMixin, ContainerMixin, Colo
             lineNs, customColors, _lineBottoms, _lineWidths,
             penY=current[1], alphaCorrection=alphaCorrection,
             fit=(fitWidth, fitHeight))
+
+    def _layoutShaped(self, layoutKey):
+        """Lay out text which is read right to left (see `languageStyle`), by
+        shaping it (see `shaping.ShapedText`).
+
+        Shaping gives the glyphs to draw for the text and where to draw them:
+        Arabic letters joined (each in the form for where it is in its word,
+        or as a ligature, e.g. lam-alef), diacritics where the font puts them
+        on the letter they're on, and brackets mirrored. Lines are broken in
+        the order the text is typed in, then each is put in the order it's
+        drawn in, so a paragraph starts on the right of its first line, and
+        text read left to right within it (e.g. numbers) is drawn left to right.
+
+        As for text laid out left to right, the first ``len(text)`` quads are
+        those of the characters of the text, so each character's is found by
+        its index. A character's quad is the first glyph of its cluster (see
+        `ShapedText`) if it's the first character of it, or nothing (no width)
+        if not (e.g. the alef of lam-alef, or a '\\n'). Any other glyphs of a
+        cluster are drawn as render-only characters (see `_renderChars`).
+
+        Parameters
+        ----------
+        layoutKey : tuple
+            Values the text is laid out according to (see `_getLayoutKey`).
+        """
+        font = self.glFont
+        text = self._text
+        n = len(text)
+        self._charIndices = np.zeros((n), dtype=int)
+        self._glIndices = np.zeros((n * 4), dtype=int)
+        self._renderChars = []
+        self._lineLenChars = []
+        # styles of each character (or None if there are none of a style)
+        styles = self._styles
+        italics = styles['italic'] if 'italic' in styles else None
+        bolds = styles['bold'] if 'bold' in styles else None
+        boldItalics = styles['bolditalic'] if 'bolditalic' in styles else None
+        colors = styles['color'] if 'color' in styles else None
+        # space added after every character (see `letterSpacing`)
+        tracking = (self.letterSpacing - 1) * font.size / 2
+        # a textbox which fits the width of its text only wraps at new lines
+        fitWidth, fitHeight = self.__dict__.get('_sizeFits', (False, False))
+        lineMax = np.inf if fitWidth else self.contentBox._size.pix[0]
+        # (glyphs are rendered for LCD subpixels, so are 3 texels wide to each
+        # pixel when the texture has only alpha)
+        alphaCorrection = 1 / 3.0 if font.atlas.format == 'alpha' else 1
+        hyphen = font["-"] if self.hyphenate else None
+        hyphenWidth = hyphen.advance[0] if hyphen is not None else 0
+        # characters with no glyph of their own (e.g. '\n') have a quad with no
+        # width, at the height of a '·' (as a '\n' has in text laid out left to
+        # right) and showing nothing of it
+        dot = font[u"·"]
+        u0, v0, u1, v1 = dot.texcoords
+        dotTexcoords = (u0, v0, u0, v1, u1, v1, u1, v0)
+
+        # shape the text, each paragraph read right to left
+        shaped = ShapedText(font.hbFont, text, baseDir='R')
+
+        # fake bold and italic of each character
+        fakeItalic = [0.0] * n
+        fakeBold = [0.0] * n
+        for i in range(n):
+            if boldItalics is not None and boldItalics[i]:
+                fakeItalic[i] = 0.1 * font.size
+                fakeBold[i] = 0.3 * font.size
+            else:
+                if italics is not None and italics[i]:
+                    fakeItalic[i] = 0.1 * font.size
+                if bolds is not None and bolds[i]:
+                    fakeBold[i] = 0.3 * font.size
+
+        # how far along the line each character is seen to go (its cluster's
+        # glyphs, given for its first character) and takes the next along
+        # (with letterSpacing, which isn't added after a cluster which doesn't
+        # move the pen along, e.g. a diacritic, which would move it off the
+        # letter it's on)
+        glyphWidths = [0.0] * n
+        spacedWidths = [0.0] * n
+
+        def measure(start, end):
+            for i in range(start, end):
+                advance = shaped.advances[i]
+                if advance:
+                    glyphWidths[i] = advance + fakeBold[i] / 2
+                    spacedWidths[i] = max(0, glyphWidths[i] + tracking)
+                else:
+                    glyphWidths[i] = spacedWidths[i] = 0.0
+
+        measure(0, n)
+
+        def canBreakAt(i):
+            """Whether a line can be broken before character i (of a word
+            broken part way through): not part way through a cluster, nor
+            between a letter and a mark on it."""
+            return (shaped.clusterStart[i] == i
+                    and not unicodedata.category(text[i]).startswith('M'))
+
+        # break the text into lines, in the order it's typed in (a line is
+        # as wide whatever order its characters are drawn in)
+        lines = []  # (start, end, whether a word is broken at its end)
+        segments = _breakableSegments(text, self._lineBreaking)
+        while segments:
+            segStart, segEnd = segments[0]
+            # a segment too wide for a line on its own is broken part way
+            # through, the rest of it starting the next line
+            k = _overlongBreak(
+                text[segStart:segEnd], spacedWidths[segStart:segEnd],
+                glyphWidths[segStart:segEnd], lineMax, hyphenWidth)
+            if k is not None:
+                # (where it can be broken)
+                brk = segStart + k
+                while brk > segStart and not canBreakAt(brk):
+                    brk -= 1
+                if brk == segStart:
+                    brk = segStart + k
+                    while brk < segEnd and not canBreakAt(brk):
+                        brk += 1
+                if segStart < brk < segEnd:
+                    # each part is drawn as a word of its own (so letters
+                    # either side of the break are as at the end and start of
+                    # a word)
+                    shaped.reshape(segStart, brk)
+                    shaped.reshape(brk, segEnd)
+                    measure(segStart, segEnd)
+                    lines.append((segStart, brk, True))
+                    segments[0] = (brk, segEnd)
+                    continue
+            # as many segments as fit on the line (and at least one)
+            pen = 0
+            nSegs = 0
+            for segStart, segEnd in segments:
+                # how far this segment's characters are seen to go (not spaces
+                # or a '\n' at its end, nor letterSpacing after its last)
+                seenEnd = segStart + len(text[segStart:segEnd].rstrip())
+                inkEnd = 0
+                penEnd = pen
+                for i in range(segStart, segEnd):
+                    if i < seenEnd:
+                        inkEnd = max(inkEnd, penEnd + glyphWidths[i])
+                    penEnd = penEnd + spacedWidths[i]
+                if nSegs and inkEnd > lineMax:
+                    break
+                pen = penEnd
+                nSegs += 1
+                if text[segEnd - 1] == '\n':
+                    break
+            lines.append((segments[0][0], segments[nSegs - 1][1], False))
+            del segments[:nSegs]
+        # text ending with '\n' (or no text) ends with an empty line
+        if not n or text[-1] == '\n':
+            lines.append((n, n, False))
+
+        # place the characters of each line, left to right
+        charVertices = [0.0] * (n * 8)
+        charTexcoords = [0.0] * (n * 8)
+        lineNs = [0] * n
+        customColors = []
+        if colors is not None:
+            customColors = [
+                (i, color) for i, color in enumerate(colors)
+                if color is not None]
+        _lineBottoms = []
+        _lineWidths = []
+        baseline = -font.ascender
+        for lineN, (start, end, broken) in enumerate(lines):
+            if lineN:
+                baseline -= font.height
+            self._lineLenChars.append(end - start)
+            # (as for text laid out left to right, there are no lines if
+            # there's no text, though there's an empty line after a '\n')
+            if n:
+                _lineBottoms.append(baseline)
+            for i in range(start, end):
+                lineNs[i] = lineN
+            # where each cluster starts along the line (and the hyphen, if a
+            # word is broken at the end of the line, which is drawn at the end
+            # of the line as it's read: the left of a line read right to left)
+            rtl = start < n and shaped.baseLevels[start] % 2
+            pen = 0.0
+            hyphenX = None
+            if broken and hyphen is not None and rtl:
+                hyphenX = pen
+                pen = pen + hyphenWidth
+            clusterX = {}
+            for first in shaped.visualClusters(start, end):
+                clusterX[first] = pen
+                pen = pen + spacedWidths[first]
+            if broken and hyphen is not None and not rtl:
+                hyphenX = pen
+            # the line's text is seen to go from the first to the last of its
+            # characters other than the spaces (and '\n') ending it
+            seenEnd = start + len(text[start:end].rstrip())
+            inkLeft, inkRight = np.inf, -np.inf
+            for first, x in clusterX.items():
+                if first < seenEnd:
+                    inkLeft = min(inkLeft, x)
+                    inkRight = max(inkRight, x + glyphWidths[first])
+            if hyphenX is not None:
+                inkLeft = min(inkLeft, hyphenX)
+                inkRight = max(inkRight, hyphenX + hyphenWidth)
+            if inkLeft > inkRight:  # (nothing seen on the line)
+                inkLeft = inkRight = 0
+            # lines start at the left of what's seen of them, so they're
+            # aligned by what's seen
+            shift = -inkLeft
+            _lineWidths.append(inkRight - inkLeft)
+            if hyphenX is not None:
+                self._renderChars.append({
+                    "line": lineN,
+                    "current": (hyphenX + shift, baseline),
+                    "glyph": hyphen,
+                })
+            # quads of each character
+            for first, x in clusterX.items():
+                x = x + shift
+                glyphs = shaped.glyphs[first]
+                color = colors[first] if colors is not None else None
+                local = 0.0
+                for k, shapedGlyph in enumerate(glyphs):
+                    glyph = font.glyphByIndex(shapedGlyph.index)
+                    gx = x + local + shapedGlyph.xOffset
+                    gy = baseline + shapedGlyph.yOffset
+                    local += shapedGlyph.xAdvance
+                    if k:
+                        # (glyphs other than the first of a cluster)
+                        self._renderChars.append({
+                            "line": lineN,
+                            "current": (gx, gy),
+                            "glyph": glyph,
+                            "color": color,
+                        })
+                        continue
+                    ul, vl, ur, vr = glyph.texcoords
+                    halfWidth = glyph.size[0] * alphaCorrection / 2
+                    yTop = gy + glyph.offset[1]
+                    yBot = yTop - glyph.size[1]
+                    xMid = gx + glyph.offset[0] + halfWidth + fakeBold[first] / 2
+                    xBotL = xMid - halfWidth - fakeItalic[first] - fakeBold[first] / 2
+                    xBotR = xMid + halfWidth - fakeItalic[first] + fakeBold[first] / 2
+                    xTopL = xMid - halfWidth - fakeBold[first] / 2
+                    xTopR = xMid + halfWidth + fakeBold[first] / 2
+                    charVertices[first * 8:first * 8 + 8] = (
+                        xTopL, yTop, xBotL, yBot, xBotR, yBot, xTopR, yTop)
+                    charTexcoords[first * 8:first * 8 + 8] = (
+                        ul, vl, ul, vr, ur, vr, ur, vl)
+                # the other characters of the cluster (or one with no glyphs)
+                # show nothing, where the cluster starts
+                yTop = baseline + dot.offset[1]
+                yBot = yTop - dot.size[1]
+                for i in range(first + (1 if glyphs else 0),
+                               shaped.clusterEnd(first)):
+                    charVertices[i * 8:i * 8 + 8] = (
+                        x, yTop, x, yBot, x, yBot, x, yTop)
+                    charTexcoords[i * 8:i * 8 + 8] = dotTexcoords
+        # (where the text ends, if there are no lines)
+        penY = baseline
+
+        self._finishLayout(
+            layoutKey, n, charVertices, charTexcoords, lineNs, customColors,
+            _lineBottoms, _lineWidths, penY=penY,
+            alphaCorrection=alphaCorrection, fit=(fitWidth, fitHeight))
 
     def _finishLayout(self, layoutKey, nChars, charVertices, charTexcoords,
                       lineNs, customColors, _lineBottoms, _lineWidths,
@@ -2847,7 +3149,9 @@ class Styling:
         One of...
             - "LTR": Text reads left-to-right (e.g. as in English)
             - "RTL": Text reads right-to-left (e.g. as in Hebrew)
-            - "arabic": Text is arabic (same as RTL but with additional transformations specific to arabic)
+            - "arabic": Text is arabic (same as RTL: either is shaped, see
+              `TextBox2._layoutShaped`)
+        Text is styled in the order it's typed in, whichever it is.
     """
 
     def __init__(self, text, syntax="md", languageStyle="LTR"):
@@ -2857,63 +3161,35 @@ class Styling:
         self.adjustments = []
         # maps indices in visible text to styles
         self.indices = []
-        # do we need arabic or bidi transformation?
-        self.needsBidi = languageStyle.lower() in ("rtl", "arabic")
-        self.needsArabic = languageStyle.lower() == "arabic"
-        # define regex patterns according to syntax
+        # define regex patterns according to syntax (text is styled in the
+        # order it's typed in, whatever direction it's read in, as it's put in
+        # the order it's drawn in once it's laid out, see `_layoutShaped`)
         self.patterns = {}
         self.escapes = []
         if syntax == "md":
             # regex patterns for formatting markdown-style
-            if self.needsBidi:
-                self.patterns = {
-                    'color': r"\[colou?r\/\](?P<content>.+?)\[colou?r *= *(?P<color>.+?)(?: +space *= *(?P<space>.+?))?\]", 
-                    'bolditalic': r"(?<![\*\\])\*\*\*(?P<content>[^\*]+?)\*\*\*(?!\*)",
-                    'bold': r"(?<![\*\\])\*\*(?P<content>[^\*]+?)\*\*(?!\*)",
-                    'italic': r"(?<![\*\\])\*(?P<content>[^\*]+?)\*(?!\*)"
-                }
-            else:
-                self.patterns = {
-                    'color': r"\[colou?r *= *(?P<color>.+?)(?: +space *= *(?P<space>.+?))?\](?P<content>.+?)\[\/colou?r\]", 
-                    'bolditalic': r"(?<![\*\\])\*\*\*(?P<content>[^\*]+?)\*\*\*(?!\*)",
-                    'bold': r"(?<![\*\\])\*\*(?P<content>[^\*]+?)\*\*(?!\*)",
-                    'italic': r"(?<![\*\\])\*(?P<content>[^\*]+?)\*(?!\*)"
-                }
+            self.patterns = {
+                'color': r"\[colou?r *= *(?P<color>.+?)(?: +space *= *(?P<space>.+?))?\](?P<content>.+?)\[\/colou?r\]",
+                'bolditalic': r"(?<![\*\\])\*\*\*(?P<content>[^\*]+?)\*\*\*(?!\*)",
+                'bold': r"(?<![\*\\])\*\*(?P<content>[^\*]+?)\*\*(?!\*)",
+                'italic': r"(?<![\*\\])\*(?P<content>[^\*]+?)\*(?!\*)"
+            }
             # escape patterns for formatting-relevant characters
             self.escapes = [
                 r"\\(?P<content>\*)"
             ]
         elif syntax == "html":
             # regex patterns for formatting html-style
-            if self.needsBidi:
-                self.patterns = {
-                    'color': r"<span\/>(?P<content>.+?)<span +style=[\"']color: *(?P<color>[^\"';]+?) *;?[\"']>", 
-                    'bolditalic': r"(?:<b\/><i\/>|<i\/><b\/>)(?P<content>.+?)(?:<b><i>|<i><b>)",
-                    'italic': r"(?<!<b\/>)<i\/>(?P<content>.+?)<i>(?!<b>)",
-                    'bold': r"(?<!<i\/>)<b\/>(?P<content>.+?)<b>(?!<i>)"
-                }
-                # hide all other HTML tags
-                self.escapes = [
-                    r"<.+?\/>(?P<content>.*?)<(?!(?:\/|b|i|span)).+?>"
-                ]
-            else:
-                self.patterns = {
-                    'color': r"<span +style=[\"']color: *(?P<color>[^\"';]+?) *;?[\"']>(?P<content>.+?)<\/span>", 
-                    'bolditalic': r"(?:<b><i>|<i><b>)(?P<content>.+?)(?:<\/b><\/i>|<\/i><\/b>)",
-                    'bold': r"(?<!<i>)<b>(?!<i>)(?P<content>.+?)(?<!<\/i>)<\/b>(?!<\/i>)",
-                    'italic': r"(?<!<b>)<i>(?!<b>)(?P<content>.+?)(?<!<\/b>)<\/i>(?!<\/b>)"
-                }
-                # hide all other HTML tags
-                self.escapes = [
-                    r"<(?!(?:\/|b|i|span)).+?>(?P<content>.*?)<\/.+?>"  
-                ]
-
-    @property
-    def arabicReshaper(self):
-        """Reshaper used to transform arabic text (`ArabicReshaper`). This is
-        shared by all `Styling` objects and built the first time it's needed.
-        """
-        return _getArabicReshaper()
+            self.patterns = {
+                'color': r"<span +style=[\"']color: *(?P<color>[^\"';]+?) *;?[\"']>(?P<content>.+?)<\/span>",
+                'bolditalic': r"(?:<b><i>|<i><b>)(?P<content>.+?)(?:<\/b><\/i>|<\/i><\/b>)",
+                'bold': r"(?<!<i>)<b>(?!<i>)(?P<content>.+?)(?<!<\/i>)<\/b>(?!<\/i>)",
+                'italic': r"(?<!<b>)<i>(?!<b>)(?P<content>.+?)(?<!<\/b>)<\/i>(?!<\/b>)"
+            }
+            # hide all other HTML tags
+            self.escapes = [
+                r"<(?!(?:\/|b|i|span)).+?>(?P<content>.*?)<\/.+?>"
+            ]
 
     def raw2visible(self, index):
         """
@@ -2974,11 +3250,6 @@ class Styling:
         self.adjustments = []
         # start with raw text
         visibleText = transformedText = self.text
-        # reshape text using bidi
-        if self.needsArabic:
-            visibleText = transformedText = self.arabicReshaper.reshape(transformedText)
-        if self.needsBidi:
-            visibleText = transformedText = bidi.get_display(transformedText)
         # get matches for all patterns
         matches = []
         for style, pattern in self.patterns.items():
