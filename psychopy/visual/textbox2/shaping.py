@@ -1,0 +1,391 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+# Part of the PsychoPy library
+# Copyright (C) 2002-2018 Jonathan Peirce (C) 2019-2026 Open Science Tools Ltd.
+# Distributed under the terms of the GNU General Public License (GPL).
+
+"""Shaping text for `TextBox2`, for scripts (e.g. Arabic and Hebrew) whose
+characters aren't simply drawn one after another.
+
+What's drawn for a character can depend on those around it: Arabic letters
+join, so take a different form at the start, middle or end of a word, some
+pairs (e.g. lam-alef) are drawn as one glyph, and where a diacritic goes
+depends on the letter it's on. All of this is in the font's OpenType tables,
+which HarfBuzz (as used by browsers, LibreOffice, Android...) reads to give the
+glyphs to draw and where to draw each one: *shaping*.
+
+Text which is read right to left may also contain text read left to right
+(e.g. numbers, or a word in English), so the order characters are drawn in
+along a line isn't the order they're stored (and typed) in. The Unicode
+Bidirectional Algorithm (UAX #9) gives each character an embedding *level*
+(odd for right to left, even for left to right), from which the order each
+line is drawn in is worked out.
+
+Text is shaped (`ShapedText`) and broken into lines in the order it's stored
+in (its *logical* order), and then each line is reordered to be drawn left to
+right (`ShapedText.visualOrder`, `ShapedText.visualClusters`), as lines must
+be broken before they're reordered (a paragraph read right to left starts on
+the right of its first line, not of its last).
+
+Positions are in pixels at the size of the HarfBuzz font given (see
+`psychopy.tools.fontmanager.GLFont.hbFont`).
+"""
+
+import unicodedata
+from collections import namedtuple
+
+import uharfbuzz as hb
+from bidi import algorithm as _bidi
+
+__all__ = ['ShapedGlyph', 'ShapedText', 'bidiLevels', 'reorderLine']
+
+# HarfBuzz positions are in 1/64ths of a pixel when its font is scaled by 64
+# times the pixel size (as `GLFont.hbFont` is, like FreeType's 26.6 values)
+_HB_UNITS = 64.0
+
+# bidi classes which rule L1 sets back to the paragraph level when they end a
+# line or come before a segment or paragraph separator (white space and
+# isolates, and the explicit formatting characters rule X9 takes out)
+_L1_TRAILING = {
+    'WS', 'FSI', 'LRI', 'RLI', 'PDI',
+    'BN', 'LRE', 'RLE', 'LRO', 'RLO', 'PDF',
+}
+_L1_SEPARATORS = {'S', 'B'}
+
+ShapedGlyph = namedtuple('ShapedGlyph', ['index', 'xAdvance', 'xOffset', 'yOffset'])
+ShapedGlyph.__doc__ = """A glyph given by shaping text, in pixels.
+
+Attributes
+----------
+index : int
+    Index of the glyph in the font (see `GLFont.glyphByIndex`).
+xAdvance : float
+    How far the glyph takes the pen along (to the right).
+xOffset, yOffset : float
+    Where the glyph is drawn relative to the pen (e.g. a diacritic moved onto
+    the letter it's on), y being up.
+"""
+
+
+def _paragraphs(text):
+    """Start and end (excluding the '\\n') of each paragraph of the text."""
+    start = 0
+    for i, char in enumerate(text):
+        if char == '\n':
+            yield start, i
+            start = i + 1
+    yield start, len(text)
+
+
+def _baseLevel(baseDir, text=''):
+    """Paragraph level for a direction ('L', 'R' or None to find it from the
+    first strongly directional character of `text`, as rule P2 does)."""
+    if baseDir is None:
+        return _bidi.get_base_level(text)
+    return _bidi.PARAGRAPH_LEVELS[baseDir.upper()]
+
+
+def bidiLevels(text, baseDir=None):
+    """Get the embedding level of each character of some text, by the Unicode
+    Bidirectional Algorithm (UAX #9, up to rule I2).
+
+    Each paragraph (split by '\\n') has its own level, which a '\\n' takes.
+    Explicit formatting characters (e.g. RLE, PDF), which the algorithm takes
+    out, take the level of the character before them (or after, at the start).
+
+    Parameters
+    ----------
+    text : str
+        Text in logical order (as typed).
+    baseDir : str or None
+        Direction of each paragraph: 'L' (left to right), 'R' (right to left),
+        or None to find it from the first strongly directional character of
+        each paragraph (left to right if there are none).
+
+    Returns
+    -------
+    levels : list[int]
+        Level of each character: odd for right to left, even for left to right.
+    baseLevels : list[int]
+        Level of the paragraph each character is in (0 or 1).
+    """
+    levels = [0] * len(text)
+    baseLevels = [0] * len(text)
+    for start, end in _paragraphs(text):
+        para = text[start:end]
+        base = _baseLevel(baseDir, para)
+        baseLevels[start:end] = [base] * (end - start)
+        if end < len(text):
+            levels[end] = baseLevels[end] = base  # (the '\n')
+        if not para:
+            continue
+        # python-bidi's steps, as `get_display` takes them, up to reordering
+        storage = _bidi.get_empty_storage()
+        storage['base_level'] = base
+        storage['base_dir'] = ('L', 'R')[base]
+        _bidi.get_embedding_levels(para, storage, False, False)
+        # (X9 takes characters out, so which they are is noted first)
+        for i, char in enumerate(storage['chars']):
+            char['index'] = i
+        _bidi.explicit_embed_and_overrides(storage, False)
+        _bidi.resolve_weak_types(storage, False)
+        _bidi.resolve_neutral_types(storage, False)
+        _bidi.resolve_implicit_levels(storage, False)
+        resolved = [None] * len(para)
+        for char in storage['chars']:
+            resolved[char['index']] = char['level']
+        # characters taken out take the level of those before them
+        last = next((lvl for lvl in resolved if lvl is not None), base)
+        for i, lvl in enumerate(resolved):
+            if lvl is None:
+                resolved[i] = last
+            else:
+                last = lvl
+        levels[start:end] = resolved
+
+    return levels, baseLevels
+
+
+def reorderLine(text, levels, baseLevel, start=0, end=None):
+    """Get the order to draw the characters of a line in, left to right (by
+    rules L1 and L2 of the Unicode Bidirectional Algorithm).
+
+    Parameters
+    ----------
+    text : str
+        Text the line is part of, in logical order.
+    levels : list[int]
+        Level of each character of the text (see `bidiLevels`).
+    baseLevel : int
+        Level of the paragraph the line is in.
+    start, end : int
+        Where the line starts and ends in the text (end excluded). By default,
+        the whole text.
+
+    Returns
+    -------
+    list[int]
+        Indices (in the text) of the characters of the line, left to right.
+    """
+    if end is None:
+        end = len(text)
+    lineLevels = list(levels[start:end])
+    # L1: separators, and white space (and isolates) before them or at the
+    # end of the line, are at the paragraph level
+    trailing = True  # (the end of the line is like a separator)
+    for i in range(end - 1, start - 1, -1):
+        bidiClass = unicodedata.bidirectional(text[i])
+        if bidiClass in _L1_SEPARATORS:
+            lineLevels[i - start] = baseLevel
+            trailing = True
+        elif trailing and bidiClass in _L1_TRAILING:
+            lineLevels[i - start] = baseLevel
+        else:
+            trailing = False
+    # L2: from the highest level down to the lowest odd one, reverse each run
+    # of characters at that level or higher
+    order = list(range(start, end))
+    if not order:
+        return order
+    highest = max(lineLevels)
+    lowestOdd = min(lvl for lvl in lineLevels) | 1
+    for level in range(highest, lowestOdd - 1, -1):
+        i = 0
+        while i < len(order):
+            if lineLevels[i] >= level:
+                j = i
+                while j < len(order) and lineLevels[j] >= level:
+                    j += 1
+                order[i:j] = order[i:j][::-1]
+                lineLevels[i:j] = lineLevels[i:j][::-1]
+                i = j
+            else:
+                i += 1
+
+    return order
+
+
+class ShapedText:
+    """Text shaped by HarfBuzz, character by character in logical order.
+
+    Each run of characters at the same embedding level (see `bidiLevels`) in
+    each paragraph is shaped in its direction. Characters are grouped into
+    *clusters*: usually a cluster is one character (diacritics included, which
+    are clusters of their own), but characters drawn as one glyph (e.g. the
+    lam-alef ligature) are one cluster. The glyphs of each cluster, and how
+    far it takes the pen along, are with its first character (in logical
+    order); the other characters of a cluster have none.
+
+    '\\n' characters aren't shaped: they have no glyphs and take the pen no
+    further along.
+
+    Parameters
+    ----------
+    hbFont : uharfbuzz.Font
+        Font to shape the text with (see `GLFont.hbFont`).
+    text : str
+        Text in logical order (as typed).
+    baseDir : str or None
+        Direction of each paragraph (see `bidiLevels`).
+    language : str or None
+        BCP 47 language tag (e.g. 'ar', 'fa', 'ur'), which some fonts draw some
+        characters differently for. If None, HarfBuzz guesses it.
+    features : dict or None
+        OpenType features to switch on or off (e.g. ``{'liga': False}``).
+
+    Attributes
+    ----------
+    text : str
+        The text.
+    levels : list[int]
+        Embedding level of each character.
+    baseLevels : list[int]
+        Level of the paragraph each character is in.
+    clusterStart : list[int]
+        Index of the first character of each character's cluster.
+    advances : list[float]
+        How far each cluster takes the pen along, in pixels, given for its
+        first character (0 for the others).
+    glyphs : list[list[ShapedGlyph]]
+        Glyphs of each cluster, left to right, given for its first character
+        (empty for the others).
+    """
+
+    def __init__(self, hbFont, text, baseDir=None, language=None,
+                 features=None):
+        self.hbFont = hbFont
+        self.text = text
+        self.language = language
+        self.features = features or {}
+        self.levels, self.baseLevels = bidiLevels(text, baseDir=baseDir)
+        n = len(text)
+        self.clusterStart = list(range(n))
+        self.advances = [0.0] * n
+        self.glyphs = [[] for _ in range(n)]
+        for start, end in _paragraphs(text):
+            # each run of characters at the same level
+            runStart = start
+            for i in range(start + 1, end + 1):
+                if i == end or self.levels[i] != self.levels[runStart]:
+                    self._shape(runStart, i)
+                    runStart = i
+
+    def __len__(self):
+        return len(self.text)
+
+    def _shape(self, start, end):
+        """Shape characters `start` to `end` (excluded), all at the same level,
+        as text on their own (so what's either side of them doesn't change
+        how they're drawn), and store their clusters."""
+        if start >= end:
+            return
+        buf = hb.Buffer()
+        buf.add_str(self.text[start:end])
+        buf.guess_segment_properties()
+        buf.direction = 'rtl' if self.levels[start] % 2 else 'ltr'
+        if self.language is not None:
+            buf.language = self.language
+        # each character its own cluster (diacritics included), other than
+        # those drawn together, with clusters in order along the run
+        buf.cluster_level = hb.BufferClusterLevel.MONOTONE_CHARACTERS
+        hb.shape(self.hbFont, buf, self.features)
+        # clear what was there (e.g. when shaped again, see `reshape`)
+        for i in range(start, end):
+            self.clusterStart[i] = i
+            self.advances[i] = 0.0
+            self.glyphs[i] = []
+        # glyphs come left to right, those of a cluster together
+        clusters = []
+        for info, pos in zip(buf.glyph_infos or [], buf.glyph_positions or []):
+            first = start + info.cluster
+            self.glyphs[first].append(ShapedGlyph(
+                info.codepoint,
+                pos.x_advance / _HB_UNITS,
+                pos.x_offset / _HB_UNITS,
+                pos.y_offset / _HB_UNITS,
+            ))
+            self.advances[first] += pos.x_advance / _HB_UNITS
+            clusters.append(first)
+        # characters from one cluster's first to the next are in it
+        firsts = sorted(set(clusters))
+        for k, first in enumerate(firsts):
+            last = firsts[k + 1] if k + 1 < len(firsts) else end
+            for i in range(first, last):
+                self.clusterStart[i] = first
+        # (characters before the first cluster, which HarfBuzz doesn't give)
+        for i in range(start, firsts[0] if firsts else end):
+            self.clusterStart[i] = i
+
+    def reshape(self, start, end):
+        """Shape some of the text again as if it were on its own, e.g. the two
+        parts of a word broken across lines, so that letters either side of
+        the break are drawn as at the end and start of a word.
+
+        Parameters
+        ----------
+        start, end : int
+            Where the text to shape again starts and ends (end excluded).
+            Should start and end at clusters (see `clusterStart`).
+        """
+        runStart = start
+        for i in range(start + 1, end + 1):
+            if (i == end or self.text[i] == '\n'
+                    or self.levels[i] != self.levels[runStart]):
+                if self.text[runStart] != '\n':
+                    self._shape(runStart, i)
+                runStart = i
+
+    def clusterEnd(self, i):
+        """Index after the last character of the cluster character `i` is in."""
+        first = self.clusterStart[i]
+        end = first + 1
+        while end < len(self.text) and self.clusterStart[end] == first:
+            end += 1
+        return end
+
+    def visualOrder(self, start=0, end=None):
+        """Get the order to draw the characters of a line in, left to right.
+
+        Parameters
+        ----------
+        start, end : int
+            Where the line starts and ends in the text (end excluded). By
+            default, the whole text (which should then be one line).
+
+        Returns
+        -------
+        list[int]
+            Indices of the characters of the line, left to right.
+        """
+        if end is None:
+            end = len(self.text)
+        if start >= end:
+            return []
+        return reorderLine(self.text, self.levels, self.baseLevels[start],
+                           start=start, end=end)
+
+    def visualClusters(self, start=0, end=None):
+        """Get the clusters of a line, left to right, as the index of the first
+        character of each (which its glyphs are given for).
+
+        Parameters
+        ----------
+        start, end : int
+            Where the line starts and ends in the text (end excluded), at
+            clusters. By default, the whole text.
+
+        Returns
+        -------
+        list[int]
+            Index of the first character of each cluster, left to right.
+        """
+        clusters = []
+        seen = set()
+        for i in self.visualOrder(start, end):
+            first = self.clusterStart[i]
+            if first not in seen:
+                seen.add(first)
+                clusters.append(first)
+
+        return clusters
